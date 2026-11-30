@@ -27,14 +27,7 @@
 | 📱 手机 · Telegram Bot | 随手转发链接、文字、截图、相册、语音、视频或 PDF，也可以附上自己的想法。 |
 | 💻 电脑 · [配套浏览器剪藏脚本](browser/tg-notion-clipper.user.js) | 在浏览网页时，通过 Tampermonkey 的可拖拽悬浮工具剪藏整页或选中的内容，转成 Markdown，按需添加个人批注，无需切换到 Telegram。 |
 
-```mermaid
-flowchart LR
-    A["📱 Telegram Bot"] --> C["Cloud Run<br/>内容提取与统一处理"]
-    B["💻 浏览器剪藏脚本"] --> C
-    C --> D["Gemini<br/>智能分类、标签与摘要"]
-    D --> E["Notion<br/>个人知识库"]
-    F["自定义分类与标签"] -.-> D
-```
+![产品框架：Telegram 与浏览器双入口、Cloud Run 统一处理、Gemini 个性化智能整理与 Notion 知识库](docs/product-framework.svg)
 
 两个入口共享同一套分类规则、标签体系和 Notion 归档流程。后台部署在 Google Cloud Run 上，也支持外部客户端通过 `/ingest` 接入。遇到页面受限或 AI 暂不可用时，系统会尽量保留可用的原始内容、附件和状态说明。
 
