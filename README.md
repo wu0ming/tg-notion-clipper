@@ -1,5 +1,7 @@
 # tg-notion-clipper
 
+简体中文 | [English](README.en.md)
+
 > 一个会跟着你一起成长的、属于自己的懒人智能剪藏工具。
 
 ## 为什么我想做这个项目？
