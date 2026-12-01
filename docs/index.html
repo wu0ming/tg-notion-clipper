@@ -1,1398 +1,1232 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>tg-notion-clipper V2.3 · 剪藏流程与上线状态</title>
-  <meta name="description" content="查看 tg-notion-clipper 当前上线功能、待配置项、版本路线图与交互式剪藏流程。" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f6f5f0">
+  <meta name="description" content="Clipper 把 Telegram 与浏览器里的收藏，按你的分类规则整理进 Notion。在线体验带来源和时间点的片段归档，并查看自部署指南。">
+  <title>Clipper · 你的私人剪藏工具</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='10' fill='%23245237'/%3E%3Cpath d='M11 14h9l3 3h14v17H11z' fill='%23d1ed94'/%3E%3C/svg%3E">
   <style>
-    *, *::before, *::after { box-sizing: border-box; border: 0 solid #e2e8f0; }
-    html { color-scheme: light; }
-    h1, h2, h3, p, pre, ul, ol { margin: 0; }
-    ol, ul { list-style: none; padding: 0; }
-    button, input, select, textarea { font: inherit; color: inherit; margin: 0; }
-    button { background: transparent; padding: 0; }
-    input, select, textarea { background: #fff; }
-    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #0284c7; outline-offset: 2px; }
+    :root {
+      color-scheme: light;
+      --paper: #f6f5f0;
+      --ink: #18291e;
+      --green: #25583a;
+      --muted: #536157;
+      --line: #ccd1c5;
+      --lime: #cbe798;
+      --dark: #1b3226;
+      --white: #fffefa;
+      --mono: "IBM Plex Mono","SFMono-Regular",Consolas,monospace;
+      --sans: "DM Sans","Inter","Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+    }
+
+    *,*:before,*:after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      scroll-padding-top: 1.4rem;
+    }
+
     body {
       margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 1rem/1.65 var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: inherit;
+      text-decoration-thickness: 1px;
+      text-underline-offset: .25em;
+    }
+
+    button,summary {
+      font: inherit;
+    }
+
+    button,a,summary {
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    button {
+      color: inherit;
+      cursor: pointer;
+    }
+
+    a:focus-visible,button:focus-visible,summary:focus-visible,video:focus-visible {
+      outline: 3px solid #528229;
+      outline-offset: 4px;
+    }
+
+    button {
+      border: 0;
+    }
+
+    h1,h2,h3,p,figure,ul,ol {
+      margin: 0;
+    }
+
+    a:active,button:active {
+      transform: translateY(1px);
+    }
+
+    [hidden] {
+      display: none!important;
+    }
+
+    .sr {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+
+    .skip {
+      position: absolute;
+      top: -8rem;
+      left: 1rem;
+      background: white;
+      padding: .6rem 1rem;
+      z-index: 5;
+    }
+
+    .skip:focus {
+      top: .5rem;
+    }
+
+    .wrap {
+      width: min(75rem,calc(100% - clamp(2.25rem,9vw,9rem)));
+      margin: auto;
+    }
+
+    .bar,.nav,.actions,.wordmark,.eyebrow,.cap,.demo-title,.shot-info,.clip-head,.tabs,.foot-links {
+      display: flex;
+      align-items: center;
+    }
+
+    .bar {
+      min-height: 5rem;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--line);
+      gap: 1rem;
+    }
+
+    .wordmark {
+      text-decoration: none;
+      gap: .57rem;
+      width: max-content;
+      font-family: "DM Sans",Arial,sans-serif;
+      font-size: 1.52rem;
+      font-weight: 790;
+      line-height: 1;
+      letter-spacing: -.075em;
+    }
+
+    .wordmark .mark {
+      position: relative;
+      width: 1.78rem;
+      height: 1.68rem;
+      background: var(--green);
+      border-radius: 5px;
+      display: inline-block;
+      transform: rotate(-4deg);
+    }
+
+    .mark:before,.mark:after {
+      content: "";
+      position: absolute;
+      background: var(--lime);
+      border-radius: 1px;
+    }
+
+    .mark:before {
+      width: 1.08rem;
+      height: .71rem;
+      left: .34rem;
+      bottom: .37rem;
+    }
+
+    .mark:after {
+      width: .55rem;
+      height: .25rem;
+      left: .34rem;
+      top: .45rem;
+    }
+
+    .nav {
+      gap: clamp(.85rem,2.7vw,2.25rem);
+    }
+
+    .nav a,.foot-links a,.text-link {
+      font-size: .93rem;
+      font-weight: 630;
+      text-decoration: none;
+    }
+
+    .nav a:hover,.foot-links a:hover,.text-link:hover {
+      text-decoration: underline;
+    }
+
+    .nav .repo {
+      display: flex;
+      align-items: center;
+      gap: .45rem;
+      border: 1px solid var(--ink);
+      border-radius: 999px;
+      padding: .38rem .85rem;
+    }
+
+    .diagonal {
+      font-family: Arial,sans-serif;
+      display: inline-block;
+      line-height: 1;
+      font-size: 1.05em;
+    }
+
+    .hero {
+      display: grid;
+      grid-template-columns: minmax(0,.92fr) minmax(0,1.08fr);
+      gap: clamp(2rem,5vw,5rem);
+      align-items: center;
+      padding: clamp(3rem,6.4vw,6.2rem) 0 clamp(3.8rem,7.2vw,6rem);
+    }
+
+    .eyebrow,.cap,.time,.spec dt,.status {
+      font: .78rem/1.5 var(--mono);
+      letter-spacing: .065em;
+    }
+
+    .eyebrow {
+      gap: .6rem;
+      color: var(--green);
+      font-size: .86rem;
+    }
+
+    .rule {
+      height: 1px;
+      width: 1.65rem;
+      background: currentColor;
+      flex: none;
+    }
+
+    .hero h1 {
+      font-size: clamp(3.25rem,5.38vw,5rem);
+      line-height: 1.14;
+      letter-spacing: -.085em;
+      font-weight: 820;
+      margin: 1.1rem 0 1.3rem;
+    }
+
+    .hero h1 span {
+      color: var(--green);
+    }
+
+    .lead {
+      max-width: 29rem;
+      color: var(--muted);
+      font-size: clamp(1rem,1.25vw,1.14rem);
+      line-height: 1.85;
+    }
+
+    .actions {
+      gap: .82rem;
+      flex-wrap: wrap;
+      margin-top: 1.65rem;
+    }
+
+    .btn {
+      border-radius: 7px;
+      padding: .7rem 1.18rem;
+      font-weight: 690;
       line-height: 1.5;
-      font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-      background-color: #f8fafc;
-      color: #0f172a;
-    }
-    .stage-card {
-      transition: all 0.2s ease;
-    }
-    .stage-card:hover {
-      transform: translateY(-2px);
-      box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.08);
-    }
-    .stage-active {
-      border-color: #0284c7 !important;
-      background-color: #f0f9ff !important;
-      box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.14);
-    }
-    .tree-node {
-      transition: all 0.25s ease;
-    }
-    .tree-node-active {
-      border-color: #0284c7 !important;
-      background: linear-gradient(135deg, #f0f9ff 0%, #e0f2fe 100%) !important;
-      box-shadow: 0 6px 18px -4px rgba(2, 132, 199, 0.22);
-      transform: scale(1.01);
-    }
-    .tree-node-dim {
-      opacity: 0.42;
-    }
-    .tree-node-warn {
-      border-color: #d97706 !important;
-      background: linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%) !important;
-      box-shadow: 0 6px 18px -4px rgba(217, 119, 6, 0.2);
-    }
-    .tree-node-ok {
-      border-color: #059669 !important;
-      background: linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%) !important;
-      box-shadow: 0 6px 18px -4px rgba(5, 150, 105, 0.2);
-    }
-    .tree-node-err {
-      border-color: #dc2626 !important;
-      background: linear-gradient(135deg, #fef2f2 0%, #fee2e2 100%) !important;
-      box-shadow: 0 6px 18px -4px rgba(220, 38, 38, 0.2);
-    }
-    .code-box {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    }
-    .tab-btn-active {
-      background-color: #0f172a;
-      color: #ffffff;
-    }
-    .tab-btn-inactive {
-      background-color: #ffffff;
-      color: #475569;
-    }
-    .tab-btn-inactive:hover {
-      background-color: #f1f5f9;
-      color: #0f172a;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
     }
 
-    /* Layout and color rules used by this document and its interactive views. */
-    .antialiased { -webkit-font-smoothing: antialiased; }
-    .bg-amber-100 { background-color: #fef3c7; }
-    .bg-amber-500 { background-color: #f59e0b; }
-    .bg-emerald-50\/70 { background-color: #ecfdf5b3; }
-    .bg-emerald-100 { background-color: #d1fae5; }
-    .bg-emerald-500 { background-color: #10b981; }
-    .bg-indigo-50 { background-color: #eef2ff; }
-    .bg-indigo-600 { background-color: #4f46e5; }
-    .bg-rose-500 { background-color: #f43f5e; }
-    .bg-sky-50 { background-color: #f0f9ff; }
-    .bg-sky-100 { background-color: #e0f2fe; }
-    .bg-sky-500 { background-color: #0ea5e9; }
-    .bg-sky-500\/20 { background-color: #0ea5e933; }
-    .bg-sky-600 { background-color: #0284c7; }
-    .bg-slate-50 { background-color: #f8fafc; }
-    .bg-slate-100 { background-color: #f1f5f9; }
-    .bg-slate-200 { background-color: #e2e8f0; }
-    .bg-slate-900 { background-color: #0f172a; }
-    .bg-white { background-color: #ffffff; }
-    .bg-white\/10 { background-color: #ffffff1a; }
-    .block { display: block; }
-    .border { border-width: 1px; }
-    .border-2 { border-width: 2px; }
-    .border-b { border-bottom-width: 1px; }
-    .border-collapse { border-collapse: collapse; }
-    .border-emerald-200 { border-color: #a7f3d0; }
-    .border-indigo-200 { border-color: #c7d2fe; }
-    .border-sky-100 { border-color: #e0f2fe; }
-    .border-sky-200 { border-color: #bae6fd; }
-    .border-sky-400\/30 { border-color: #38bdf84d; }
-    .border-sky-400\/40 { border-color: #38bdf866; }
-    .border-sky-600 { border-color: #0284c7; }
-    .border-slate-100 { border-color: #f1f5f9; }
-    .border-slate-200 { border-color: #e2e8f0; }
-    .border-slate-300 { border-color: #cbd5e1; }
-    .border-slate-700 { border-color: #334155; }
-    .border-slate-800 { border-color: #1e293b; }
-    .border-slate-900 { border-color: #0f172a; }
-    .border-t { border-top-width: 1px; }
-    .col-span-2 { grid-column: span 2 / span 2; }
-    .cursor-pointer { cursor: pointer; }
-    .divide-slate-100 > * + * { border-color: #f1f5f9; }
-    .divide-y > * + * { border-top-width: 1px; }
-    .flex { display: flex; }
-    .flex-1 { flex: 1 1 0%; min-width: 0; }
-    .flex-col { flex-direction: column; }
-    .flex-wrap { flex-wrap: wrap; }
-    .font-bold { font-weight: 700; }
-    .font-medium { font-weight: 500; }
-    .font-mono { font-family: ui-monospace, Consolas, monospace; }
-    .font-semibold { font-weight: 600; }
-    .gap-1 { gap: 0.25rem; }
-    .gap-1\.5 { gap: 0.375rem; }
-    .gap-2 { gap: 0.5rem; }
-    .gap-2\.5 { gap: 0.625rem; }
-    .gap-3 { gap: 0.75rem; }
-    .gap-4 { gap: 1rem; }
-    .gap-5 { gap: 1.25rem; }
-    .grid { display: grid; }
-    .h-2\.5 { height: 0.625rem; }
-    .h-5 { height: 1.25rem; }
-    .h-10 { height: 2.5rem; }
-    .inline-flex { display: inline-flex; }
-    .items-center { align-items: center; }
-    .items-start { align-items: flex-start; }
-    .justify-between { justify-content: space-between; }
-    .justify-center { justify-content: center; }
-    .line-clamp-2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-    .max-w-7xl { max-width: 80rem; }
-    .mb-1\.5 { margin-bottom: 0.375rem; }
-    .mb-2 { margin-bottom: 0.5rem; }
-    .mb-2\.5 { margin-bottom: 0.625rem; }
-    .mb-4 { margin-bottom: 1rem; }
-    .mb-5 { margin-bottom: 1.25rem; }
-    .min-h-\[44px\] { min-height: 44px; }
-    .min-h-screen { min-height: 100vh; }
-    .mt-0\.5 { margin-top: 0.125rem; }
-    .mt-1 { margin-top: 0.25rem; }
-    .mt-1\.5 { margin-top: 0.375rem; }
-    .mt-2 { margin-top: 0.5rem; }
-    .mt-2\.5 { margin-top: 0.625rem; }
-    .mx-auto { margin-inline: auto; }
-    .opacity-80 { opacity: .8; }
-    .overflow-x-auto { overflow-x: auto; }
-    .p-2\.5 { padding: 0.625rem; }
-    .p-3 { padding: 0.75rem; }
-    .p-3\.5 { padding: 0.875rem; }
-    .p-4 { padding: 1rem; }
-    .p-5 { padding: 1.25rem; }
-    .pt-1 { padding-top: 0.25rem; }
-    .pt-2 { padding-top: 0.5rem; }
-    .px-1\.5 { padding-inline: 0.375rem; }
-    .px-2 { padding-inline: 0.5rem; }
-    .px-2\.5 { padding-inline: 0.625rem; }
-    .px-3 { padding-inline: 0.75rem; }
-    .px-3\.5 { padding-inline: 0.875rem; }
-    .px-4 { padding-inline: 1rem; }
-    .py-0\.5 { padding-block: 0.125rem; }
-    .py-1 { padding-block: 0.25rem; }
-    .py-1\.5 { padding-block: 0.375rem; }
-    .py-2 { padding-block: 0.5rem; }
-    .py-2\.5 { padding-block: 0.625rem; }
-    .py-4 { padding-block: 1rem; }
-    .py-6 { padding-block: 1.5rem; }
-    .ring-2 { box-shadow: 0 0 0 2px var(--ring-color, #bae6fd); }
-    .ring-sky-200 { --ring-color: #bae6fd; }
-    .rounded { border-radius: .25rem; }
-    .rounded-2xl { border-radius: 1rem; }
-    .rounded-full { border-radius: 999px; }
-    .rounded-lg { border-radius: .5rem; }
-    .rounded-md { border-radius: .375rem; }
-    .rounded-xl { border-radius: .75rem; }
-    .self-start { align-self: flex-start; }
-    .shadow-sm { box-shadow: 0 1px 3px rgb(15 23 42 / .08); }
-    .shrink-0 { flex-shrink: 0; }
-    .space-y-2 > * + * { margin-top: 0.5rem; }
-    .space-y-2\.5 > * + * { margin-top: 0.625rem; }
-    .space-y-3 > * + * { margin-top: 0.75rem; }
-    .space-y-4 > * + * { margin-top: 1rem; }
-    .space-y-5 > * + * { margin-top: 1.25rem; }
-    .space-y-6 > * + * { margin-top: 1.5rem; }
-    .sticky { position: sticky; }
-    .text-\[10px\] { font-size: 10px; }
-    .text-\[11px\] { font-size: 11px; }
-    .text-amber-700 { color: #b45309; }
-    .text-amber-800 { color: #92400e; }
-    .text-base { font-size: 1rem; line-height: 1.5rem; }
-    .text-emerald-700 { color: #047857; }
-    .text-emerald-800 { color: #065f46; }
-    .text-emerald-900 { color: #064e3b; }
-    .text-indigo-700 { color: #4338ca; }
-    .text-indigo-800 { color: #3730a3; }
-    .text-left { text-align: left; }
-    .text-lg { font-size: 1.125rem; line-height: 1.75rem; }
-    .text-sky-300 { color: #7dd3fc; }
-    .text-sky-400 { color: #38bdf8; }
-    .text-sky-700 { color: #0369a1; }
-    .text-sky-800 { color: #075985; }
-    .text-slate-100 { color: #f1f5f9; }
-    .text-slate-200 { color: #e2e8f0; }
-    .text-slate-400 { color: #94a3b8; }
-    .text-slate-500 { color: #64748b; }
-    .text-slate-600 { color: #475569; }
-    .text-slate-700 { color: #334155; }
-    .text-slate-800 { color: #1e293b; }
-    .text-slate-900 { color: #0f172a; }
-    .text-sm { font-size: .875rem; line-height: 1.25rem; }
-    .text-white { color: #ffffff; }
-    .text-xl { font-size: 1.25rem; line-height: 1.75rem; }
-    .text-xs { font-size: .75rem; line-height: 1rem; }
-    .top-0 { top: 0; }
-    .tracking-tight { letter-spacing: -.025em; }
-    .tracking-wider { letter-spacing: .05em; }
-    .transition { transition: background-color .18s ease, color .18s ease, border-color .18s ease, box-shadow .18s ease; }
-    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .uppercase { text-transform: uppercase; }
-    .w-2\.5 { width: 0.625rem; }
-    .w-5 { width: 1.25rem; }
-    .w-10 { width: 2.5rem; }
-    .w-full { width: 100%; }
-    .whitespace-nowrap { white-space: nowrap; }
-    .whitespace-pre-line { white-space: pre-line; }
-    .whitespace-pre-wrap { white-space: pre-wrap; }
-    .z-30 { z-index: 30; }
-    .grid-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
-    .grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .focus\:outline-none:focus { outline: 0; }
-    .focus\:ring-2:focus { box-shadow: 0 0 0 2px var(--ring-color, #bae6fd); }
-    .focus\:ring-sky-500:focus { --ring-color: #0ea5e9; }
-    .hover\:bg-indigo-100:hover { background-color: #e0e7ff; }
-    .hover\:bg-rose-50:hover { background-color: #fff1f2; }
-    .hover\:bg-sky-100:hover { background-color: #e0f2fe; }
-    .hover\:bg-sky-700:hover { background-color: #0369a1; }
-    .hover\:bg-slate-50:hover { background-color: #f8fafc; }
-    .hover\:bg-slate-200:hover { background-color: #e2e8f0; }
-    .hover\:bg-slate-800:hover { background-color: #1e293b; }
-    .hover\:border-rose-200:hover { border-color: #fecdd3; }
-    .hover\:text-rose-700:hover { color: #be123c; }
-    .leading-relaxed { line-height: 1.625; }
-    .hidden { display: none; }
-    @media (min-width: 640px) {
-      .sm\:flex-row { flex-direction: row; }
-      .sm\:items-center { align-items: center; }
-      .sm\:justify-between { justify-content: space-between; }
-      .sm\:px-6 { padding-inline: 1.5rem; }
-      .sm\:self-auto { align-self: auto; }
-      .sm\:text-base { font-size: 1rem; line-height: 1.5rem; }
-      .sm\:text-lg { font-size: 1.125rem; line-height: 1.75rem; }
-      .sm\:text-sm { font-size: .875rem; line-height: 1.25rem; }
-      .sm\:text-xl { font-size: 1.25rem; line-height: 1.75rem; }
-      .sm\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .sm\:grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    }
-    @media (min-width: 768px) {
-      .md\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .md\:grid-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-    }
-    @media (min-width: 1024px) {
-      .lg\:col-span-1 { grid-column: span 1 / span 1; }
-      .lg\:col-span-5 { grid-column: span 5 / span 5; }
-      .lg\:col-span-7 { grid-column: span 7 / span 7; }
-      .lg\:flex-row { flex-direction: row; }
-      .lg\:items-center { align-items: center; }
-      .lg\:justify-between { justify-content: space-between; }
-      .lg\:grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-      .lg\:grid-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-      .lg\:grid-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-      .lg\:grid-cols-12 { grid-template-columns: repeat(12, minmax(0, 1fr)); }
-    }
-    @media (min-width: 1280px) {
-      .xl\:col-span-5 { grid-column: span 5 / span 5; }
-      .xl\:col-span-7 { grid-column: span 7 / span 7; }
-      .xl\:grid-cols-12 { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+    .btn.primary {
+      background: var(--green);
+      color: white;
+      border: 1px solid var(--green);
     }
 
-    /* View-specific refinements */
-    header { box-shadow: 0 2px 10px rgb(15 23 42 / .14); }
-    header nav { flex-shrink: 0; }
-    header nav .tab-btn-active { background: #075985; border-color: #38bdf8; }
-    header nav .tab-btn-inactive { background: #1e293b; border-color: #334155; color: #e2e8f0; }
-    header nav .tab-btn-inactive:hover { background: #334155; color: #fff; }
-    .stage-card { min-width: 0; }
-    .stage-card > .flex { flex-wrap: wrap; }
-    .stage-card .line-clamp-2 { min-height: 2rem; }
-    #btn-step-prev:disabled, #btn-step-next:disabled { opacity: .55; cursor: default; }
-    #new-suggested-tag { width: 0; }
-    #flow-detail-panel p, #flow-detail-panel pre, #prompt-preview { overflow-wrap: anywhere; }
-    #view-channels th, #view-channels td { vertical-align: top; }
-    #view-channels table { min-width: 48rem; }
-    @media (max-width: 639px) {
-      header { position: static !important; }
-      header nav .tab-btn { flex: 1 0 45%; }
+    .btn.primary:hover {
+      background: #1a432a;
     }
-    @media (min-width: 768px) and (max-width: 895px) {
-      #flow-stages-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+    .btn.secondary {
+      border: 1px solid #8c998a;
+      color: var(--ink);
     }
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after { transition-duration: 0s !important; }
+
+    .btn.secondary:hover {
+      background: #e8eddf;
     }
-    .release-hero { padding: clamp(1.25rem, 3.4vw, 2.4rem); border: 1px solid #cbdbea; border-radius: 1.15rem; background: #fff; }
-    .release-hero h2 { font-size: clamp(1.45rem, 3vw, 2.2rem); line-height: 1.25; letter-spacing: -.025em; }
-    .release-hero p { max-width: 72ch; margin-top: .65rem; color: #475569; }
-    .release-links { display: flex; flex-wrap: wrap; gap: .45rem 1.1rem; margin-top: 1.05rem; font-size: .9rem; }
-    .release-links a, .release-roadmap a, .release-card a { color: #036b93; text-underline-offset: .2em; }
-    .release-status-grid, .release-flow-grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: .85rem; }
-    .release-flow-grid { grid-template-columns: repeat(4, minmax(0,1fr)); }
-    .release-card, .release-flow-step { padding: 1rem 1.1rem; min-width: 0; border: 1px solid #dbe5ef; border-radius: .9rem; background: #fff; }
-    .release-flow-step { background: #eef6ff; }
-    .release-flow-step h3, .release-card h3 { font-size: 1rem; font-weight: 700; }
-    .release-flow-step p, .release-card p, .release-roadmap p { color: #475569; font-size: .9rem; margin-top: .35rem; }
-    .release-card ul { list-style: disc; padding-left: 1.1rem; margin-top: .45rem; color: #334155; font-size: .9rem; }
-    .release-card li + li { margin-top: .38rem; }
-    .release-live { border-top: .24rem solid #0f766e; }
-    .release-config { border-top: .24rem solid #a16207; }
-    .release-build { border-top: .24rem solid #5750a7; }
-    .release-roadmap { border: 1px solid #dbe5ef; border-radius: .9rem; padding: 1rem 1.1rem; background: #fff; }
-    .release-roadmap summary { cursor: pointer; font-weight: 700; }
-    .release-roadmap details { margin-top: .65rem; padding-top: .65rem; border-top: 1px solid #e2e8f0; }
-    @media (max-width: 760px) { .release-status-grid { grid-template-columns: 1fr; } .release-flow-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } }
-    @media (max-width: 360px) { .release-flow-grid { grid-template-columns: 1fr; } }
+
+    .hero-foot {
+      font-size: .85rem;
+      margin-top: 1.18rem;
+      color: var(--muted);
+    }
+
+    .preview {
+      background: var(--dark);
+      color: #fffefa;
+      padding: .75rem;
+      border-radius: 17px;
+      border: 1px solid #273f30;
+      box-shadow: 0 15px 38px -25px #11291caa;
+      position: relative;
+    }
+
+    .preview__top,.preview__bottom {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: .5rem;
+    }
+
+    .preview__top {
+      padding: .05rem .25rem .55rem;
+    }
+
+    .cap {
+      gap: .48rem;
+      color: #e1ead9;
+      font-size: .75rem;
+    }
+
+    .aperture {
+      width: .8rem;
+      aspect-ratio: 1;
+      border: 1.5px solid currentColor;
+      border-radius: 2px;
+      transform: rotate(45deg);
+    }
+
+    .cap-right,.shot-info {
+      color: #dce6d9;
+      font: .76rem/1.45 var(--mono);
+    }
+
+    .screen {
+      aspect-ratio: 16/9;
+      border-radius: 7px;
+      background: #a5a895;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .screen img,.screen video {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+    }
+
+    .screen img {
+      object-position: 50% 53%;
+    }
+
+    .screen:has(video:not([hidden])) .viewfinder {
+      display: none;
+    }
+
+    .viewfinder {
+      position: absolute;
+      inset: 8%;
+      pointer-events: none;
+      background: linear-gradient(#fff9,#fff9) left top/15px 1px,linear-gradient(#fff9,#fff9) left top/1px 15px,linear-gradient(#fff9,#fff9) right top/15px 1px,linear-gradient(#fff9,#fff9) right top/1px 15px,linear-gradient(#fff9,#fff9) left bottom/15px 1px,linear-gradient(#fff9,#fff9) left bottom/1px 15px,linear-gradient(#fff9,#fff9) right bottom/15px 1px,linear-gradient(#fff9,#fff9) right bottom/1px 15px;
+      background-repeat: no-repeat;
+    }
+
+    .preview__bottom {
+      padding: .7rem .3rem .08rem;
+    }
+
+    .shot-info {
+      display: grid;
+      gap: .12rem;
+    }
+
+    .shot-info strong {
+      color: white;
+      font: 680 1.06rem/1.4 var(--sans);
+    }
+
+    .play {
+      display: flex;
+      gap: .5rem;
+      align-items: center;
+      justify-content: center;
+      min-height: 40px;
+      background: var(--lime);
+      border-radius: 999px;
+      padding: .42rem .85rem;
+      font-weight: 720;
+      color: #203625;
+      white-space: nowrap;
+    }
+
+    .play:hover {
+      background: #dff0b8;
+    }
+
+    .play-icon {
+      width: 0;
+      height: 0;
+      display: inline-block;
+      border-top: 5px solid transparent;
+      border-bottom: 5px solid transparent;
+      border-left: 8px solid currentColor;
+    }
+
+    .hero-strip {
+      display: flex;
+      gap: .45rem;
+      margin-top: .66rem;
+      justify-content: center;
+    }
+
+    .hero-strip button {
+      flex: 1 1 0;
+      min-height: 40px;
+      border: 1px solid var(--line);
+      border-radius: 5px;
+      background: transparent;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: .4rem;
+      font-size: .87rem;
+    }
+
+    .hero-strip button[aria-pressed=true],.hero-strip button:hover {
+      border-color: var(--green);
+      color: var(--green);
+      background: #e7eddc;
+    }
+
+    .time {
+      letter-spacing: 0;
+      font-size: .8rem;
+    }
+
+    .section {
+      padding: clamp(3.7rem,7vw,6.1rem) 0;
+    }
+
+    .dark {
+      background: var(--dark);
+      color: var(--white);
+    }
+
+    .dark .eyebrow {
+      color: var(--lime);
+    }
+
+    h2 {
+      font-size: clamp(2rem,3.6vw,3rem);
+      line-height: 1.22;
+      letter-spacing: -.065em;
+      margin: .65rem 0 1rem;
+      font-weight: 780;
+    }
+
+    .dark .sub {
+      color: #c8d2c5;
+    }
+
+    .sub {
+      max-width: 42rem;
+      color: var(--muted);
+      line-height: 1.8;
+    }
+
+    .demo-grid {
+      display: grid;
+      grid-template-columns: minmax(0,.77fr) minmax(0,1.23fr);
+      gap: clamp(1.8rem,6vw,5.6rem);
+      margin-top: 2rem;
+      align-items: start;
+    }
+
+    .demo-title {
+      gap: .6rem;
+      font-size: .9rem;
+      color: #dce8d7;
+      margin-bottom: .68rem;
+      font-weight: 630;
+    }
+
+    .choices {
+      display: grid;
+      gap: .55rem;
+    }
+
+    .choice {
+      display: flex;
+      gap: .7rem;
+      text-align: left;
+      background: transparent;
+      align-items: center;
+      border: 1px solid #586c5c;
+      border-radius: 7px;
+      padding: .78rem .85rem;
+      min-height: 52px;
+      color: #edf1e8;
+      font-weight: 560;
+      line-height: 1.45;
+    }
+
+    .choice:before {
+      content: "";
+      width: .9rem;
+      height: .9rem;
+      border: 1px solid #92a18e;
+      border-radius: 100%;
+      flex: none;
+    }
+
+    .choice[aria-pressed=true] {
+      background: #344f3c;
+      border-color: #c2df93;
+    }
+
+    .choice[aria-pressed=true]:before {
+      border: .24rem solid var(--lime);
+      background: var(--dark);
+    }
+
+    .choice:hover {
+      background: #304b3a;
+    }
+
+    .sample-note {
+      color: #b9c8b8;
+      font-size: .9rem;
+      line-height: 1.7;
+      margin-top: 1rem;
+    }
+
+    .archive {
+      background: var(--white);
+      color: var(--ink);
+      border-radius: 12px;
+      padding: clamp(1.15rem,2.8vw,2.1rem);
+    }
+
+    .clip-head {
+      justify-content: space-between;
+      gap: .5rem;
+      color: var(--muted);
+      font-size: .83rem;
+    }
+
+    .page-icon {
+      width: 1.05rem;
+      height: 1.22rem;
+      border: 1.5px solid currentColor;
+      border-radius: 2px;
+      display: inline-block;
+      vertical-align: middle;
+      margin-right: .4rem;
+      position: relative;
+    }
+
+    .page-icon:before,.page-icon:after {
+      content: "";
+      position: absolute;
+      left: 2px;
+      right: 2px;
+      height: 1px;
+      background: currentColor;
+      top: 4px;
+    }
+
+    .page-icon:after {
+      top: 8px;
+    }
+
+    .status {
+      color: var(--green);
+      border: 1px solid #b3c4a9;
+      padding: .15rem .48rem;
+      border-radius: 4px;
+      font-size: .75rem;
+      letter-spacing: 0;
+    }
+
+    .archive h3 {
+      margin: .92rem 0 .35rem;
+      font-size: clamp(1.35rem,2.2vw,1.74rem);
+      line-height: 1.33;
+      letter-spacing: -.035em;
+    }
+
+    .archive .description {
+      color: var(--muted);
+      font-size: .95rem;
+    }
+
+    .results {
+      margin: .8rem 0 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .result {
+      display: flex;
+      gap: .75rem;
+      align-items: center;
+      border-top: 1px solid #d8dcd1;
+      padding: .65rem 0;
+    }
+
+    .result:last-child {
+      padding-bottom: 0;
+    }
+
+    .result img {
+      width: 4.8rem;
+      aspect-ratio: 1.7;
+      object-fit: cover;
+      border: 1px solid #d2d2c6;
+      border-radius: 4px;
+    }
+
+    .result .time {
+      color: var(--green);
+      font-weight: 680;
+    }
+
+    .result b {
+      display: block;
+      font-size: .94rem;
+      font-weight: 620;
+    }
+
+    .empty {
+      padding: .95rem 0 0;
+      margin-top: 1rem;
+      border-top: 1px solid var(--line);
+      font-size: .94rem;
+      color: var(--muted);
+    }
+
+    .source-case {
+      border-top: 1px solid #566d5b;
+      margin-top: 2rem;
+      padding-top: 1.1rem;
+      color: #dce4d9;
+      font-size: .94rem;
+      display: grid;
+      grid-template-columns: minmax(0,.77fr) minmax(0,1.23fr);
+      gap: clamp(1.8rem,6vw,5.6rem);
+      align-items: start;
+    }
+
+    .source-case strong {
+      color: var(--white);
+    }
+
+    .source-case a {
+      color: var(--lime);
+      overflow-wrap: anywhere;
+    }
+
+    .source-case p {
+      line-height: 1.75;
+    }
+
+    .config {
+      display: grid;
+      grid-template-columns: minmax(0,1fr) minmax(0,1.08fr);
+      gap: clamp(2rem,6vw,6rem);
+      align-items: center;
+    }
+
+    .tabs {
+      flex-wrap: wrap;
+      gap: .5rem;
+      margin: 1.5rem 0 0;
+    }
+
+    .tabs button {
+      background: transparent;
+      color: var(--muted);
+      padding: .42rem .8rem;
+      min-height: 40px;
+      border: 1px solid #b2bcae;
+      border-radius: 999px;
+      font-size: .92rem;
+      font-weight: 600;
+    }
+
+    .tabs button:hover,.tabs button[aria-pressed=true] {
+      color: var(--white);
+      background: var(--green);
+      border-color: var(--green);
+    }
+
+    .spec {
+      position: relative;
+      border: 1px solid #bfcab9;
+      border-top: 5px solid #609051;
+      border-radius: 1px;
+      background: #fffefa;
+      padding: 1.35rem clamp(1.1rem,2.65vw,2rem);
+    }
+
+    .spec header {
+      display: flex;
+      align-items: center;
+      gap: .6rem;
+      padding-bottom: .75rem;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .folder {
+      width: 1.32rem;
+      height: .89rem;
+      border-radius: 1px 2px 2px 2px;
+      background: #679052;
+      position: relative;
+      margin-top: .1rem;
+    }
+
+    .folder:before {
+      content: "";
+      position: absolute;
+      width: .65rem;
+      height: .23rem;
+      top: -.18rem;
+      background: inherit;
+      border-radius: 2px 2px 0 0;
+    }
+
+    .spec h3 {
+      font-size: 1.22rem;
+    }
+
+    .spec dl {
+      display: grid;
+      grid-template-columns: max-content 1fr;
+      gap: .8rem .9rem;
+      margin: 1rem 0 .35rem;
+    }
+
+    .spec dt {
+      font-family: var(--sans);
+      color: var(--muted);
+      letter-spacing: 0;
+      font-size: .87rem;
+      align-self: start;
+    }
+
+    .spec dd {
+      margin: 0;
+      font-size: .95rem;
+    }
+
+    .tag {
+      display: inline-block;
+      background: #e9efdf;
+      padding: .1rem .45rem;
+      border-radius: 4px;
+      color: #36532e;
+      margin: .05rem .2rem .08rem 0;
+      font-size: .86rem;
+    }
+
+    .guide {
+      border-top: 1px solid var(--line);
+    }
+
+    .guide-grid {
+      display: grid;
+      grid-template-columns: .8fr 1.2fr;
+      gap: clamp(2rem,6vw,6rem);
+      align-items: start;
+    }
+
+    .setup {
+      list-style: none;
+      counter-reset: s;
+      padding: 0;
+    }
+
+    .setup li {
+      counter-increment: s;
+      position: relative;
+      padding: .88rem 0 .88rem 3.1rem;
+      border-top: 1px solid var(--line);
+    }
+
+    .setup li:before {
+      content: counter(s,decimal-leading-zero);
+      position: absolute;
+      left: .1rem;
+      top: 1.1rem;
+      color: var(--green);
+      font: .85rem var(--mono);
+    }
+
+    .setup li:last-child {
+      border-bottom: 1px solid var(--line);
+    }
+
+    .setup strong {
+      font-size: 1.06rem;
+    }
+
+    .setup p {
+      font-size: .93rem;
+      color: var(--muted);
+      margin-top: .13rem;
+    }
+
+    code {
+      font:  .88em var(--mono);
+      overflow-wrap: anywhere;
+    }
+
+    .footer {
+      border-top: 1px solid var(--line);
+      padding: 1.45rem 0 2.3rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .foot-links {
+      gap: .65rem 1.25rem;
+      flex-wrap: wrap;
+    }
+
+    .foot-links a {
+      font-size: .86rem;
+    }
+
+    .license {
+      color: var(--muted);
+      font-size: .8rem;
+    }
+
+    .source-case h3 {
+      margin-bottom: .35rem;
+      font-size: 1.17rem;
+      color: var(--white);
+    }
+
+    .verified {
+      list-style: none;
+      padding: 0;
+      margin: 0 0 .75rem;
+    }
+
+    .verified li + li {
+      border-top: 1px solid #516452;
+    }
+
+    .verified a {
+      display: flex;
+      align-items: baseline;
+      gap: .75rem;
+      padding: .43rem 0;
+      text-decoration: none;
+    }
+
+    .verified a:hover strong,
+    .verified a:focus-visible strong {
+      text-decoration: underline;
+    }
+
+    .verified .time {
+      white-space: nowrap;
+    }
+
+    .source-meta {
+      color: #bacaba;
+      font-size: .86rem;
+    }
+
+    .questions {
+      margin-top: 2rem;
+      border-top: 1px solid var(--line);
+    }
+
+    .questions details {
+      border-bottom: 1px solid var(--line);
+    }
+
+    .questions summary {
+      padding: .82rem .2rem;
+      color: var(--green);
+      cursor: pointer;
+      font-weight: 640;
+    }
+
+    .questions p {
+      max-width: 50rem;
+      margin: 0 0 .95rem;
+      color: var(--muted);
+    }
+
+    @media(max-width:800px) {
+      .hero {
+        grid-template-columns: .95fr 1.05fr;
+        gap: 1.4rem;
+      }
+      .hero h1 {
+        font-size: clamp(2.7rem,6vw,3.8rem);
+      }
+      .nav {
+        gap: 1rem;
+      }
+      .demo-grid,.source-case,.guide-grid,.config {
+        gap: 1.75rem;
+      }
+      .hero-strip button {
+        flex-wrap: wrap;
+        gap: .05rem .4rem;
+        padding: .2rem;
+      }
+      .spec dl {
+        column-gap: .65rem;
+      }
+    }
+
+    @media(max-width:650px) {
+      .wrap {
+        width: calc(100% - 2.25rem);
+      }
+      .bar {
+        min-height: 4rem;
+      }
+      .nav a.optional {
+        display: none;
+      }
+      .nav {
+        gap: .78rem;
+      }
+      .nav .repo {
+        padding: .32rem .63rem;
+      }
+      .hero,.config,.guide-grid,.demo-grid,.source-case {
+        grid-template-columns: 1fr;
+      }
+      .hero {
+        padding: 2.6rem 0 3.2rem;
+        gap: 1.6rem;
+      }
+      .hero h1 {
+        font-size: clamp(3rem,10.6vw,4.3rem);
+        margin: .8rem 0;
+      }
+      .lead {
+        max-width: 35rem;
+      }
+      .actions {
+        margin-top: 1.15rem;
+      }
+      .hero-foot {
+        margin-top: .75rem;
+      }
+      .hero-strip button {
+        flex-wrap: nowrap;
+      }
+      .demo-grid {
+        gap: 1.1rem;
+        margin-top: 1.35rem;
+      }
+      .source-case {
+        gap: .35rem;
+      }
+      .section {
+        padding: 3.35rem 0;
+      }
+      .choice {
+        min-height: 46px;
+      }
+      .sample-note {
+        margin-top: .55rem;
+      }
+      .config,.guide-grid {
+        gap: 1.35rem;
+      }
+      .tabs {
+        margin-top: .9rem;
+      }
+      .footer {
+        align-items: start;
+      }
+      .wordmark {
+        font-size: 1.4rem;
+      }
+      .nav a {
+        font-size: .88rem;
+      }
+      .spec dl {
+        row-gap: .65rem;
+      }
+      .result img {
+        width: 4rem;
+      }
+    }
+
+    @media(max-width:360px) {
+      .wrap {
+        width: calc(100% - 1.5rem);
+      }
+      .nav {
+        gap: .55rem;
+      }
+      .hero-strip button {
+        font-size: .79rem;
+      }
+      .hero-strip .time {
+        font-size: .72rem;
+      }
+      .btn {
+        padding: .62rem .9rem;
+      }
+    }
+
+    @media(prefers-reduced-motion:reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+      *,*:before,*:after {
+        animation-duration: .01ms!important;
+        transition-duration: .01ms!important;
+      }
+    }
   </style>
 </head>
-<body class="min-h-screen antialiased">
-
-  <!-- Top Header -->
-  <header class="bg-slate-900 text-white border-b border-slate-800 sticky top-0 z-30">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-      <div class="flex items-start sm:items-center gap-3">
-        <div class="w-10 h-10 rounded-xl bg-sky-500/20 border border-sky-400/40 flex items-center justify-center text-xl shrink-0">
-          🧭
-        </div>
-        <div>
-          <div class="flex flex-wrap items-center gap-2">
-            <h1 class="text-lg sm:text-xl font-bold tracking-tight">tg-notion-clipper · V2.3</h1>
-          </div>
-          <p class="text-xs sm:text-sm text-slate-400 mt-0.5">上线状态、剪藏流程和交互演示</p>
-        </div>
-      </div>
-      <!-- View Tabs -->
-      <nav class="flex flex-wrap gap-1.5" aria-label="视图切换">
-        <button type="button" id="tab-status" data-tab="status" aria-pressed="true" aria-controls="view-status" class="tab-btn tab-btn-active px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border border-slate-700 cursor-pointer">
-          上线状态
-        </button>
-        <button type="button" id="tab-flow" data-tab="flow" aria-pressed="false" aria-controls="view-flow" class="tab-btn tab-btn-inactive px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border border-slate-200 cursor-pointer">
-          全链路数据流
-        </button>
-        <button type="button" id="tab-tree" data-tab="tree" aria-pressed="false" aria-controls="view-tree" class="tab-btn tab-btn-inactive px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border border-slate-200 cursor-pointer">
-          交互式决策树
-        </button>
-        <button type="button" id="tab-channels" data-tab="channels" aria-pressed="false" aria-controls="view-channels" class="tab-btn tab-btn-inactive px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border border-slate-200 cursor-pointer">
-          抓取降级矩阵
-        </button>
-        <button type="button" id="tab-tags" data-tab="tags" aria-pressed="false" aria-controls="view-tags" class="tab-btn tab-btn-inactive px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border border-slate-200 cursor-pointer">
-          建议标签沙盒
-        </button>
-      </nav>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+<header class="bar wrap">
+  <a href="#main" class="wordmark" aria-label="Clipper 首页"><i class="mark" aria-hidden="true"></i>Clipper</a>
+  <nav class="nav" aria-label="网站导航">
+    <a class="optional" href="#demo">片段演示</a><a class="optional" href="#rules">分类配置</a><a href="#setup">开始使用</a>
+    <a class="repo" href="https://github.com/wu0ming/tg-notion-clipper">GitHub <span aria-hidden="true" class="diagonal">↗</span></a>
+  </nav>
+</header>
+<main id="main">
+  <section class="hero wrap" aria-labelledby="headline">
+    <div>
+      <p class="eyebrow"><span class="rule"></span>TELEGRAM × NOTION</p>
+      <h1 id="headline">随手收藏，<br><span>按需归档。</span></h1>
+      <p class="lead">把视频、文章或照片转发给 Clipper，再说一句你想留下什么。它按你的分类和标签，把素材整理进自己的 Notion。</p>
+      <div class="actions"><a class="btn primary" href="#demo">体验片段归档</a><a class="btn secondary" href="#setup">部署我的 Clipper</a></div>
+      <p class="hero-foot">手机用 Telegram，电脑用浏览器剪藏脚本。</p>
     </div>
-  </header>
-
-  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-
-    <section id="view-status" class="space-y-5">
-      <div class="release-hero">
-        <h2>剪藏流程与上线状态</h2>
-        <p>首批 V2.3 已上线。Cloud Run、带密钥的 Webhook、Notion 读取与 Flash-Lite 已通过真实服务检查。剪藏写入仍待隔离环境的端到端验收。</p>
-        <div class="release-links">
-          <a href="https://github.com/wu0ming/tg-notion-clipper#启用-github-discussions">启用 GitHub Discussions</a>
-          <a href="https://github.com/wu0ming/tg-notion-clipper/issues/8">查看 Issues 路线图</a>
-          <a href="https://github.com/wu0ming/tg-notion-clipper/commit/771e0a5c52c4462b6b24d38f54c61716009e9ded">生产发布提交</a>
+    <figure aria-label="原创灯光样片，可选择时间点或播放整段">
+      <div class="preview">
+        <div class="preview__top"><span class="cap"><i class="aperture" aria-hidden="true"></i> 剪藏样片</span><span class="cap-right">MP4 &nbsp; / &nbsp; 00:09</span></div>
+        <div class="screen">
+          <img id="poster" src="media/desk-reading.webp" alt="绿色阅读灯照亮木桌上的书本，来自原创灯光演示样片" width="960" height="610" fetchpriority="high">
+          <video id="player" hidden playsinline controls preload="none" aria-label="阅读灯三种光线的九秒无声样片" poster="media/desk-reading.webp">
+            <source src="media/desk-light.mp4" type="video/mp4">
+            <track kind="captions" srclang="zh" label="中文章节" src="media/desk-light.vtt" default>
+            <a href="media/desk-light.mp4">下载九秒样片</a>
+          </video>
+          <div aria-hidden="true" class="viewfinder"></div>
         </div>
+        <div class="preview__bottom"><div class="shot-info"><strong>书桌的三种光线</strong><span id="hero-current">00:03 · 阅读暖光</span></div><button id="play" class="play" type="button"><span class="play-icon" aria-hidden="true"></span><span id="play-label">播放样片</span></button></div>
       </div>
-      <div class="release-flow-grid" aria-label="剪藏主流程">
-        <article class="release-flow-step"><h3>Telegram / 浏览器</h3><p>链接、文字、图片、语音、PDF 与网页剪藏</p></article>
-        <article class="release-flow-step"><h3>来源与查重</h3><p>保留转发原文和个人批注，纯链接前置查重</p></article>
-        <article class="release-flow-step"><h3>抓取与分析</h3><p>专用接口与网页抓取回退，普通任务优先用 Flash-Lite</p></article>
-        <article class="release-flow-step"><h3>Notion 归档</h3><p>保存来源、原文、批注和标签，返回页面链接</p></article>
+      <div class="hero-strip" role="group" aria-label="按时间点预览样片">
+        <button type="button" data-shot="0" aria-pressed="false"><span class="time">00:00</span> 自然光</button>
+        <button type="button" data-shot="1" aria-pressed="true"><span class="time">00:03</span> 阅读暖光</button>
+        <button type="button" data-shot="2" aria-pressed="false"><span class="time">00:06</span> 夜灯</button>
       </div>
-      <div class="release-status-grid">
-        <article class="release-card release-live">
-          <h3>已部署</h3>
-          <ul>
-            <li>转发来源、个人批注与纯链接查重</li>
-            <li>GitHub 仓库、Issue、PR、Release 的 REST 抓取</li>
-            <li>Flash-Lite 与 Token 用量日志</li>
-          </ul>
-        </article>
-        <article class="release-card release-config">
-          <h3>待配置与验收</h3>
-          <ul>
-            <li>Discussions GraphQL 缺少生产 <code>GITHUB_TOKEN</code></li>
-            <li>真实 Telegram → Notion 隔离写入</li>
-            <li>可选 Jina 预算与 Defuddle 实包验证</li>
-          </ul>
-        </article>
-        <article class="release-card release-build">
-          <h3>仍需开发</h3>
-          <ul>
-            <li>相册聚合、跨来源增量合并</li>
-            <li>Telegram 视频文件、视频链接与字幕</li>
-            <li>模板、检索与导出、多人隔离和队列</li>
-          </ul>
-        </article>
+    </figure>
+  </section>
+
+  <section id="demo" class="section dark" aria-labelledby="demo-heading"><div class="wrap">
+    <p class="eyebrow"><span class="rule"></span>视频剪藏</p>
+    <h2 id="demo-heading">只留下你点名的片段。</h2>
+    <p class="sub">来源、时间和画面一起存，回看时能找到原处。选一句归档要求，看看同一条样片会生成怎样的笔记。</p>
+    <div class="demo-grid">
+      <div>
+        <p class="demo-title">你的 Telegram 消息</p>
+        <div class="choices" role="group" aria-label="选择模拟归档要求">
+          <button type="button" class="choice" data-request="reading" aria-pressed="true">只记阅读暖光，附一张截图。</button>
+          <button type="button" class="choice" data-request="all" aria-pressed="false">把三种光线按顺序整理下来。</button>
+          <button type="button" class="choice" data-request="unknown" aria-pressed="false">帮我找出彩色灯带变化的片段。</button>
+        </div>
+        <p class="sample-note">本页使用原创样片和随片章节在本地演示。切换选项无需登录或调用模型。</p>
       </div>
-      <div class="release-roadmap">
-        <h3>后续顺序</h3>
-        <details open>
-          <summary>补齐 V2.3 验收</summary>
-          <p>先接入 Discussions 只读令牌并确认返回主帖和评论，再用隔离 Notion 库跑真实消息，记录重复率、平均 Token 和失败退路。模型逐次用量已可记录，线上节省幅度待测。</p>
-        </details>
-        <details>
-          <summary>优先解决重复页和相册</summary>
-          <p>先做 <a href="https://github.com/wu0ming/tg-notion-clipper/issues/5">#5 相册与跨来源合并</a>。保留新来源和附件，并对乱序、重发和部分失败做幂等测试。</p>
-        </details>
-        <details>
-          <summary>再扩展视频、检索和多人使用</summary>
-          <p>先支持 <a href="https://github.com/wu0ming/tg-notion-clipper/issues/2">#2 视频文件</a>，再做 <a href="https://github.com/wu0ming/tg-notion-clipper/issues/4">#4 视频分析</a> 和 <a href="https://github.com/wu0ming/tg-notion-clipper/issues/11">#11 实体模板</a>，后续补检索与导出、用户隔离、持久队列。</p>
-        </details>
+      <article class="archive" aria-live="polite" aria-atomic="true">
+        <div class="clip-head"><span><i class="page-icon" aria-hidden="true"></i> Notion 归档预览</span><span class="status" id="archive-status">已定位</span></div>
+        <h3 id="archive-title">书桌布光 · 阅读暖光</h3>
+        <p id="archive-desc" class="description">「未来的家」 / 灯光布置 · 按章节定位，保留原片截图。</p>
+        <ul id="result" class="results"><li class="result"><img src="media/desk-reading.webp" width="120" height="76" loading="lazy" alt="阅读暖光片段实帧"><div><span class="time">00:03 – 00:06</span><b>阅读暖光</b></div></li></ul>
+        <p id="pending" class="empty" hidden>保留原视频和你的要求。可以回复具体时间段，或补充带时间的字幕再归档。</p>
+      </article>
+    </div>
+    <div class="source-case">
+      <div>
+        <h3>实际案例 · B 站健身视频</h3>
+        <p>“帮我整理视频里讲到的四个动作。” 这四段已对照原片人工核对，点开可以回到 UP 主的对应画面。</p>
       </div>
-    </section>
-
-    <!-- ==================== VIEW 1: END-TO-END DATA FLOW ==================== -->
-    <section id="view-flow" class="hidden space-y-5">
-      <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
-          <div>
-            <h2 class="text-base sm:text-lg font-bold text-slate-900">端到端数据流全景（点击任意阶段查看源码改造详情）</h2>
-            <p class="text-xs sm:text-sm text-slate-500">对应源码 <code>app.py</code> / <code>router.py</code> / <code>gemini_processor.py</code> / <code>category_config.py</code> / <code>notion_writer.py</code></p>
-          </div>
-          <span class="text-xs px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 font-medium self-start sm:self-auto">共 5 个核心阶段</span>
-        </div>
-
-        <!-- 5 Stage Horizontal Pipeline -->
-        <div class="grid grid-cols-1 md:grid-cols-5 gap-3" id="flow-stages-grid">
-          <!-- Rendered by JS -->
-        </div>
+      <div>
+        <ul class="verified" aria-label="人工核对的四段动作，点击在 B 站打开">
+          <li><a href="https://www.bilibili.com/video/BV1zT421i7NG/?t=185"><span class="time">03:05 – 03:18</span><strong>扶墙站立勾脚</strong></a></li>
+          <li><a href="https://www.bilibili.com/video/BV1zT421i7NG/?t=198"><span class="time">03:18 – 03:32</span><strong>仰卧抬腿</strong></a></li>
+          <li><a href="https://www.bilibili.com/video/BV1zT421i7NG/?t=212"><span class="time">03:32 – 03:51</span><strong>坐姿脚尖外旋／内旋屈伸膝</strong></a></li>
+          <li><a href="https://www.bilibili.com/video/BV1zT421i7NG/?t=231"><span class="time">03:51 – 04:08</span><strong>宽距蹲起</strong></a></li>
+        </ul>
+        <p class="source-meta">自动读取画面文字（OCR）和片段归档正在候选版中验证。<a href="https://github.com/wu0ming/tg-notion-clipper/tree/feat/evidence-video-archive">查看候选版</a></p>
       </div>
+    </div>
+  </div></section>
 
-      <!-- Stage Detail Inspector -->
-      <div class="grid grid-cols-1 lg:grid-cols-3 gap-5" id="flow-detail-panel">
-        <!-- Rendered by JS -->
+  <section id="rules" class="section wrap config" aria-labelledby="rules-heading">
+    <div><p class="eyebrow"><span class="rule"></span>自定义分类</p>
+      <h2 id="rules-heading">兴趣变了，<br>分类也能跟着变。</h2>
+      <p class="sub">最近在看装修，就给「未来的家」定义风格和用途。下次学新技能，在 Notion 的分类配置表里加一行，就能沿用同一个剪藏入口。</p>
+      <div class="tabs" role="group" aria-label="预览分类配置范例">
+        <button type="button" data-rule="home" aria-pressed="true">未来的家</button>
+        <button type="button" data-rule="training" aria-pressed="false">训练笔记</button>
+        <button type="button" data-rule="tools" aria-pressed="false">工具箱</button>
       </div>
-    </section>
+    </div>
+    <aside class="spec" aria-live="polite" aria-atomic="true"><header><i class="folder" aria-hidden="true"></i><h3 id="rule-title">未来的家</h3></header>
+      <dl><dt>收录内容</dt><dd id="rule-scope">探家视频、照明方案、收纳布局</dd><dt>示例标签</dt><dd id="rule-tags"><span class="tag">软装</span><span class="tag">好点子</span><span class="tag">现代</span></dd><dt>整理用途</dt><dd id="rule-use">装修前把喜欢的细节筛出来，带给设计师。</dd></dl>
+    </aside>
+  </section>
 
-    <!-- ==================== VIEW 2: INTERACTIVE DECISION TREE ==================== -->
-    <section id="view-tree" class="hidden space-y-5">
-      <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-        <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 mb-4">
-          <div>
-            <h2 class="text-base sm:text-lg font-bold text-slate-900">交互式决策树与场景推演</h2>
-            <p class="text-xs sm:text-sm text-slate-500">选择一个真实使用场景，高亮查看系统的分支判断路径、降级触发点、表情变化与 Notion 写入结果。</p>
-          </div>
-          <div class="flex items-center gap-2">
-            <button type="button" id="btn-step-prev" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 cursor-pointer">
-              上一步
-            </button>
-            <button type="button" id="btn-step-next" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-sky-600 hover:bg-sky-700 text-white cursor-pointer">
-              下一步推演
-            </button>
-            <button type="button" id="btn-step-all" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 text-white cursor-pointer">
-              显示全路径
-            </button>
-          </div>
-        </div>
-
-        <!-- Scenario Selector Pills -->
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 mb-5" id="scenario-buttons">
-          <!-- Rendered by JS -->
-        </div>
-
-        <!-- Decision Tree Layout + Live Trace -->
-        <div class="grid grid-cols-1 xl:grid-cols-12 gap-5">
-          <!-- Visual Tree Diagram (7 cols) -->
-          <div class="xl:col-span-7 bg-slate-50 rounded-xl border border-slate-200 p-4 space-y-3" id="decision-tree-canvas">
-            <!-- Level 1: Entry & Auth -->
-            <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Layer 1 · Telegram Webhook 入口与鉴权</div>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div id="node-entry" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="flex items-center justify-between">
-                  <span class="text-xs font-bold text-slate-800">① 鉴权 + update_id 去重</span>
-                  <span class="text-sm">👀</span>
-                </div>
-                <p class="text-xs text-slate-500 mt-1">HMAC 校验 + 白名单通过后，立即贴 <b>👀</b> 确认已收到</p>
-              </div>
-              <div id="node-modal-check" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="flex items-center justify-between">
-                  <span class="text-xs font-bold text-slate-800">② 模态分流判断</span>
-                  <span class="text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">app.py</span>
-                </div>
-                <p class="text-xs text-slate-500 mt-1">Voice/Audio · Photo/PDF · URL · 纯文本</p>
-              </div>
-            </div>
-
-            <!-- Level 2: Fetching / Media Branch -->
-            <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider pt-1">Layer 2 · 内容获取与四级瀑布降级</div>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <div id="node-multimodal" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="text-xs font-bold text-slate-800">③A 原生多模态通道</div>
-                <p class="text-xs text-slate-500 mt-1">getFile 下载字节流 + 保留 caption，直传 Gemini Part.from_bytes</p>
-              </div>
-              <div id="node-dedup" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="text-xs font-bold text-slate-800">③B URL 幂等查重</div>
-                <p class="text-xs text-slate-500 mt-1">归一化后查 Notion 归档和已配置的收件箱，已存在则贴 <b>👍</b> 结束</p>
-              </div>
-              <div id="node-tier1" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="text-xs font-bold text-slate-800">④ Tier 1 专用 API</div>
-                <p class="text-xs text-slate-500 mt-1">GitHub REST API / FxTwitter / V2EX / Reddit / 微信直连</p>
-              </div>
-            </div>
-
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <div id="node-tier2" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="text-xs font-bold text-slate-800">⑤ Tier 2 5渠道通用链</div>
-                <p class="text-xs text-slate-500 mt-1">Tavily → Firecrawl → ZenRows → Jina → httpx 直连 + 质量门</p>
-              </div>
-              <div id="node-tier3" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="text-xs font-bold text-slate-800">⑥ Tier 3 Gemini 联网</div>
-                <p class="text-xs text-slate-500 mt-1">全败触发 URL Context 官方联网抢救</p>
-              </div>
-              <div id="node-tier4" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="text-xs font-bold text-slate-800">⑦ Tier 4 收件箱兜底</div>
-                <p class="text-xs text-slate-500 mt-1">私有库、付费墙或死链：保留原始链接与失败记录</p>
-              </div>
-            </div>
-
-            <!-- Level 3: AI Classifier & Tagging -->
-            <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider pt-1">Layer 3 · 分类打标与三级容错</div>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div id="node-gemini-ok" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="text-xs font-bold text-slate-800">⑧A Gemini 分类 + 建议标签融合</div>
-                <p class="text-xs text-slate-500 mt-1">注入 Notion 分类规则与「建议标签（高优参考）」，匹配必选 + AI 相关标签补全</p>
-              </div>
-              <div id="node-gemini-fallback" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="text-xs font-bold text-slate-800">⑧B Level 2/3 分类器保底</div>
-                <p class="text-xs text-slate-500 mt-1">Schema 失败走 JSON 宽松解析；双模型全挂标 <code>AI_PENDING</code> 直入库</p>
-              </div>
-            </div>
-
-            <!-- Level 4: Notion & Final Reaction -->
-            <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider pt-1">Layer 4 · Notion 落库与表情状态闭环</div>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <div id="node-out-ok" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="flex items-center justify-between">
-                  <span class="text-xs font-bold text-emerald-800">⑨A 正常归档</span>
-                  <span class="text-base">👌</span>
-                </div>
-                <p class="text-xs text-slate-500 mt-1">写入 Notion 总表 + 引用回复卡片 + 表情替换为 👌</p>
-              </div>
-              <div id="node-out-warn" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="flex items-center justify-between">
-                  <span class="text-xs font-bold text-amber-800">⑨B 降级/兜底入库</span>
-                  <span class="text-base">🤔</span>
-                </div>
-                <p class="text-xs text-slate-500 mt-1">Tier 3/4 或 AI_PENDING 入库 + 提示人工复核 + 替换为 🤔</p>
-              </div>
-              <div id="node-out-dup" class="tree-node bg-white rounded-xl border-2 border-slate-200 p-3">
-                <div class="flex items-center justify-between">
-                  <span class="text-xs font-bold text-sky-800">⑨C 去重 / 异常</span>
-                  <span class="text-base">👍 / 👎</span>
-                </div>
-                <p class="text-xs text-slate-500 mt-1">已存在贴 👍 返回旧页链接；不可恢复错误贴 👎 报原因</p>
-              </div>
-            </div>
-          </div>
-
-          <!-- Right Trace & Output Preview (5 cols) -->
-          <div class="xl:col-span-5 flex flex-col gap-4" id="scenario-trace-panel">
-            <!-- Rendered by JS -->
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ==================== VIEW 3: CHANNELS & FALLBACK MATRIX ==================== -->
-    <section id="view-channels" class="hidden space-y-5">
-      <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
-          <div>
-            <h2 class="text-base sm:text-lg font-bold text-slate-900">抓取服务全景与按平台降级链</h2>
-            <p class="text-xs sm:text-sm text-slate-500">解答“配置了几个服务、为什么 GitHub 报错、失败后按什么顺序切换”</p>
-          </div>
-          <div class="flex flex-wrap gap-1.5" id="platform-filter-btns">
-            <!-- Rendered by JS -->
-          </div>
-        </div>
-
-        <!-- Platform Route Highlight -->
-        <div id="platform-route-box" class="bg-slate-900 text-slate-100 rounded-xl p-4 mb-5">
-          <!-- Rendered by JS -->
-        </div>
-
-        <!-- Full Service Table -->
-        <div class="overflow-x-auto">
-          <table class="w-full text-left border-collapse text-xs sm:text-sm">
-            <thead>
-              <tr class="border-b border-slate-200 bg-slate-50 text-slate-600">
-                <th class="py-2.5 px-3 font-semibold">层级</th>
-                <th class="py-2.5 px-3 font-semibold">服务 / 渠道</th>
-                <th class="py-2.5 px-3 font-semibold">鉴权环境变量</th>
-                <th class="py-2.5 px-3 font-semibold">额度与成本</th>
-                <th class="py-2.5 px-3 font-semibold">职责与降级条件</th>
-              </tr>
-            </thead>
-            <tbody id="channels-table-body" class="divide-y divide-slate-100">
-              <!-- Rendered by JS -->
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- Gemini Harness Box -->
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div class="flex items-center gap-2 mb-2">
-            <span class="px-2 py-0.5 text-xs font-semibold rounded bg-emerald-100 text-emerald-800">官方原生内置</span>
-            <h3 class="text-sm sm:text-base font-bold text-slate-900">URL Context（url_context）</h3>
-          </div>
-          <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">
-            默认关闭，需在请求 <code>tools</code> 中传入 <code>types.Tool(url_context=types.UrlContext())</code>。采用两步检索（先查 Google 内部索引缓存，未命中则实时抓取），支持 HTML/JSON/PDF/GitHub 仓库。阅读的页面内容计入模型输入。
-          </p>
-        </div>
-        <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div class="flex items-center gap-2 mb-2">
-            <span class="px-2 py-0.5 text-xs font-semibold rounded bg-sky-100 text-sky-800">核验规则</span>
-            <h3 class="text-sm sm:text-base font-bold text-slate-900">来源确认与降级</h3>
-          </div>
-          <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">
-            只在 URL Context 确认读取原始链接、返回有效内容时归档。无法读取时保留链接、批注和失败原因。
-          </p>
-        </div>
-      </div>
-    </section>
-
-    <!-- ==================== VIEW 4: SUGGESTED TAGS PLAYGROUND ==================== -->
-    <section id="view-tags" class="hidden space-y-5">
-      <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-        <div class="mb-4">
-          <h2 class="text-base sm:text-lg font-bold text-slate-900">建议标签「高优先级优先参考」融合沙盒</h2>
-          <p class="text-xs sm:text-sm text-slate-500">
-            模拟你在 Notion「分类配置」表（<code>NOTION_DB_CONFIG</code>）中维护的「建议标签」如何注入 Gemini 上下文，以及 AI 如何在“命中优先放 + 自主自由补充”之间平衡。
-          </p>
-        </div>
-
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <!-- Left Controls (5 cols) -->
-          <div class="lg:col-span-5 space-y-4">
-            <div>
-              <label for="tag-cat-select" class="block text-xs font-semibold text-slate-700 mb-1.5">1. 选择 Notion 分类（同步真实 rules.yaml 5 大分类）</label>
-              <select id="tag-cat-select" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-sky-500">
-                <!-- Rendered by JS -->
-              </select>
-            </div>
-
-            <div>
-              <div class="flex items-center justify-between mb-1.5">
-                <label class="text-xs font-semibold text-slate-700">2. 你的「建议标签」池（高优先级参考）</label>
-                <span class="text-xs text-slate-400">点击标签可删除</span>
-              </div>
-              <div id="suggested-tags-chips" class="flex flex-wrap gap-1.5 p-2.5 rounded-lg bg-slate-50 border border-slate-200 min-h-[44px]">
-                <!-- Rendered by JS -->
-              </div>
-              <div class="flex gap-2 mt-2">
-                <input type="text" id="new-suggested-tag" placeholder="输入自定义建议标签（如 电池护照、必读工具）" class="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-sky-500" />
-                <button type="button" id="btn-add-tag" class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-medium cursor-pointer shrink-0">
-                  添加标签
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <label for="sample-clip-input" class="block text-xs font-semibold text-slate-700 mb-1.5">3. 模拟剪藏素材内容（可修改测试匹配效果）</label>
-              <textarea id="sample-clip-input" rows="4" class="w-full rounded-lg border border-slate-300 p-2.5 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"></textarea>
-              <div class="flex flex-wrap gap-1.5 mt-2">
-                <button type="button" id="btn-preset-match" class="px-2.5 py-1 rounded-md bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 text-xs font-medium cursor-pointer">
-                  示例：命中多个建议标签
-                </button>
-                <button type="button" id="btn-preset-partial" class="px-2.5 py-1 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-medium cursor-pointer">
-                  示例：仅命中 1 个 + AI 补充
-                </button>
-                <button type="button" id="btn-preset-none" class="px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-medium cursor-pointer">
-                  示例：完全不命中（AI 全自主）
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Right Prompt + Output Preview (7 cols) -->
-          <div class="lg:col-span-7 space-y-4">
-            <div class="bg-slate-900 rounded-xl p-4 text-slate-100">
-              <div class="flex items-center justify-between mb-2">
-                <span class="text-xs font-semibold text-sky-400">注入 Gemini API 的 Prompt 上下文片段</span>
-                <span class="text-xs text-slate-400">gemini_processor.py</span>
-              </div>
-              <pre id="prompt-preview" class="code-box text-xs leading-relaxed whitespace-pre-wrap text-slate-200 overflow-x-auto"></pre>
-            </div>
-
-            <div class="bg-slate-50 rounded-xl border border-slate-200 p-4 space-y-3">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-bold text-slate-800">模拟写入 Notion 的最终单字段 <code>tags</code> 结果（2~5 个）</span>
-                <span class="text-xs text-slate-500">优先参考 · 匹配必选 · 同义收敛</span>
-              </div>
-              <div id="final-tags-result" class="flex flex-wrap gap-2">
-                <!-- Rendered by JS -->
-              </div>
-              <p id="tag-logic-explanation" class="text-xs text-slate-600 leading-relaxed"></p>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-  </main>
-
-  <script>
-    // ==================== DATA MODEL ====================
-    const FLOW_STAGES = [
-      {
-        id: 'stage1',
-        num: '01',
-        title: 'Telegram 与浏览器入口',
-        file: 'app.py + telegram_source.py',
-        badge: '鉴权与来源',
-        summary: '验证 Webhook 或剪藏配对码，区分转发内容、随附说明与显式批注。',
-        scope: 'Telegram 支持链接、纯文本、图片、语音和 PDF。浏览器可发送整页 Markdown 或选区。多媒体相册和视频文件仍待开发。',
-        behavior: 'Telegram 按白名单和消息标识处理，并给原消息回执。转发内容保存原作者与原始文字，转发里的指令和标签作为来源信息处理。普通附言标为「随附说明」。',
-        payload: '{\n  "input_type": "Image | Voice | PDF | Link | Text",\n  "media_bytes": "&lt;Telegram getFile 二进制流&gt;",\n  "forwarded_text": "转发原文",\n  "user_note": "显式个人批注"\n}'
-      },
-      {
-        id: 'stage2',
-        num: '02',
-        title: '链接规范化与前置查重',
-        file: 'utils.py + notion_writer.py',
-        badge: '👍 命中去重',
-        summary: '清洗追踪参数，纯链接在抓取和调用模型前先查询 Notion。',
-        scope: '纯链接并发锁限于同一服务实例。带新说明或来源的链接按 Telegram 消息键处理，暂时可能独立建页，跨来源合并见 Issue #5。',
-        behavior: '跟踪参数和可展开短链用于归一化。命中纯链接查重后，回执返回已有 Notion 页面。浏览器使用 ClipKey，仍可对同一地址保存不同选区。',
-        payload: '{\n  "clean_url": "https://github.com/owner/repo",\n  "source_type": "GitHub",\n  "dedup_hit": false,\n  "on_hit_reaction": "👍"\n}'
-      },
-      {
-        id: 'stage3',
-        num: '03',
-        title: '四级瀑布式容错抓取链',
-        file: 'router.py',
-        badge: '4 个处理层级',
-        summary: '专用 API → 通用链 → Gemini URL Context → 保留原始素材。',
-        scope: 'REST 支持仓库、文件、Issue、PR 与 Release。Discussions 官方 GraphQL 路由需 GITHUB_TOKEN。未配置时走通用抓取回退。',
-        behavior: '通用链依次尝试 Tavily → Firecrawl → ZenRows → Jina → 直连 HTML。Defuddle 是本地可选前置。Jina 可配置预算，超限后继续直连。',
-        payload: '{\n  "fetch_tier": "Tier1-API | Tier2-Chain | Tier3-GeminiWeb | Tier4-Fallback",\n  "channel": "GitHub REST API",\n  "status": "PASS | PARTIAL | NEEDS_GEMINI_WEB | FALLBACK"\n}'
-      },
-      {
-        id: 'stage4',
-        num: '04',
-        title: 'Gemini 分流与建议标签',
-        file: 'gemini_processor.py + category_config.py',
-        badge: '三级容错',
-        summary: '常规任务优先用 Flash-Lite，结合 Notion 动态分类输出结构化摘要。',
-        scope: '日常正文保留约 5,500 字首尾。较大 PDF 和明确精读可优先用 Flash。线上成本和质量还需同样本比较。',
-        behavior: '分类和建议标签来自 Notion 配置，支持 /reload。已有请求记录输入、输出、思考和缓存 Token。分析失败时保留素材并标记 AI_PENDING。',
-        payload: '{\n  "model": "gemini-3.5-flash-lite",\n  "fallback_model": "gemini-3.8-flash",\n  "logs": "gemini_usage",\n  "tags": ["建议标签命中项", "AI补充标签"]\n}'
-      },
-      {
-        id: 'stage5',
-        num: '05',
-        title: 'Notion 归档与 Telegram 回执',
-        file: 'notion_writer.py + app.py',
-        badge: '👌 / 🤔 / 👎',
-        summary: '正常内容写入归档总表。待整理素材进入已配置的收件箱，并在 Telegram 原消息旁更新表情。',
-        scope: '有独立收件箱时可用它留存失败素材。归档表的 TelegramKey 用于消息映射和追加批注，ClipKey 用于浏览器剪藏查重。',
-        behavior: '保留原文、来源、可上传附件和显式批注，Telegram 回执包含 Notion 链接。浏览器发来的 Markdown 写入「剪藏原文」子页面。',
-        payload: '{\n  "notion_db": "NOTION_DB_ARCHIVE | NOTION_DB_INBOX",\n  "final_reaction": "👌 | 🤔 | 👍 | 👎",\n  "reply_parameters": {"message_id": 1024}\n}'
-      }
-    ];
-
-    const SCENARIOS = [
-      {
-        id: 'github-ok',
-        title: '① 公开 GitHub 仓库',
-        tag: 'Tier 1 命中',
-        emojiFlow: '👀 → 👌',
-        inputPreview: '用户发送：https://github.com/marimo-team/marimo',
-        steps: [
-          { node: 'node-entry', status: 'active', label: 'Webhook 接单贴 👀', detail: '通过白名单校验后尝试给原消息贴上 👀，确认收到。' },
-          { node: 'node-modal-check', status: 'active', label: '识别为 URL 链接', detail: 'extract_url() 提取 GitHub 仓库地址，detect_source() 识别为 GitHub。' },
-          { node: 'node-dedup', status: 'active', label: 'Notion 查重未命中', detail: '归档总表和已配置的收件箱都没有相同链接，继续抓取。' },
-          { node: 'node-tier1', status: 'ok', label: '命中 Tier 1 GitHub REST API', detail: '免爬虫直接拉取仓库元数据（Stars/语言/Topics）+ Base64 解码可取得的 README。' },
-          { node: 'node-gemini-ok', status: 'ok', label: 'Gemini 分类 + 建议标签命中', detail: '归类「技术工具与开源」，匹配建议标签并补充具体工具标签。' },
-          { node: 'node-out-ok', status: 'ok', label: '入库成功，表情变 👌', detail: '写入 Notion 总表（FetchTier=Tier1-API），引用回复卡片，原消息表情原地替换为 👌。' }
-        ],
-        notionOut: { category: '技术工具与开源', tags: ['开源项目', 'Python', 'Notebook', 'marimo'], status: 'PASS', tier: 'Tier1-API' }
-      },
-      {
-        id: 'anti-crawl-tier3',
-        title: '② 强反爬页触发 Gemini 联网',
-        tag: 'Tier 3 抢救',
-        emojiFlow: '👀 → 🤔',
-        inputPreview: '用户发送：某 Cloudflare 强拦截技术博客或 GitHub 异常页',
-        steps: [
-          { node: 'node-entry', status: 'active', label: 'Webhook 接单贴 👀', detail: '白名单校验通过，秒贴 👀。' },
-          { node: 'node-modal-check', status: 'active', label: '识别为通用 URL', detail: '无专用 API，准备进入通用抓取链。' },
-          { node: 'node-dedup', status: 'active', label: 'Notion 查重未命中', detail: '确认新链接。' },
-          { node: 'node-tier2', status: 'warn', label: 'Tier 2 五渠道全败', detail: '按 Tavily → Firecrawl → ZenRows(静/JS) → Jina → 直连 依次尝试，均被拦截或有效正文不足 151 字，返回 NEEDS_GEMINI_WEB。' },
-          { node: 'node-tier3', status: 'warn', label: '触发 Tier 3 Gemini 原生联网', detail: '自动开启 URL Context，仅在原始链接得到核验时采用提取到的网页正文。' },
-          { node: 'node-gemini-ok', status: 'active', label: '宽松 JSON 提取 + 建议标签', detail: '联网模式下切 Level 2 宽松 JSON 解析并融合建议标签。' },
-          { node: 'node-out-warn', status: 'warn', label: '降级入库，表情变 🤔', detail: '成功落库（FetchTier=Tier3-GeminiWeb），原消息表情变为 🤔 提示已走联网兜底。' }
-        ],
-        notionOut: { category: '行业研报与专业洞察', tags: ['ESG', '法规合规', '欧盟市场'], status: 'PARTIAL', tier: 'Tier3-GeminiWeb' }
-      },
-      {
-        id: 'private-tier4',
-        title: '③ 私有仓库 / 死链兜底',
-        tag: 'Tier 4 原始素材留存',
-        emojiFlow: '👀 → 🤔',
-        inputPreview: '用户发送：https://github.com/company/private-repo 帮我留存下周复盘',
-        steps: [
-          { node: 'node-entry', status: 'active', label: 'Webhook 接单贴 👀', detail: '收到消息并贴 👀。' },
-          { node: 'node-modal-check', status: 'active', label: '识别 URL + 附带批注', detail: '提取链接与批注“帮我留存下周复盘”。' },
-          { node: 'node-tier1', status: 'warn', label: 'GitHub API 返回 404', detail: '私有仓库无权限访问，流转下一级。' },
-          { node: 'node-tier2', status: 'warn', label: 'Tier 2 通用链均受限', detail: '均遇到登录墙或 404。' },
-          { node: 'node-tier3', status: 'warn', label: 'Tier 3 联网亦无公开信息', detail: 'URL Context 无法读取私有库。' },
-          { node: 'node-tier4', status: 'warn', label: '触发 Tier 4 收件箱兜底', detail: '严禁编造内容，保留原始链接、用户批注和已尝试的抓取渠道。' },
-          { node: 'node-out-warn', status: 'warn', label: '保底入库，表情变 🤔', detail: '以 FALLBACK 状态归档。配置收件箱时写入收件箱，并贴 🤔 提示待复核。' }
-        ],
-        notionOut: { category: '技术工具与开源', tags: ['待复核', 'GitHub'], status: 'FALLBACK', tier: 'Tier4-Fallback' }
-      },
-      {
-        id: 'photo-caption',
-        title: '④ 截图 + 配文多模态',
-        tag: '不丢图片',
-        emojiFlow: '👀 → 👌',
-        inputPreview: '用户发送：[架构图截图] + 配文“这套电池护照数据流值得参考”',
-        steps: [
-          { node: 'node-entry', status: 'active', label: 'Webhook 接单贴 👀', detail: '收到带图消息，立刻贴 👀。' },
-          { node: 'node-modal-check', status: 'active', label: '识别为图片和配文', detail: '保留图片字节和配文。已标识的转发原文与显式个人批注分别处理。' },
-          { node: 'node-multimodal', status: 'ok', label: '下载图片字节流直传', detail: '通过 Telegram getFile 拉取 JPEG 字节流，打包为 Part.from_bytes(image/jpeg) + user_note。' },
-          { node: 'node-gemini-ok', status: 'ok', label: 'Gemini 原生 OCR + 语义归类', detail: '一步完成图片文字识别、要点提炼与建议标签匹配。' },
-          { node: 'node-out-ok', status: 'ok', label: '多模态入库，表情变 👌', detail: '写入 Notion（InputType=Image），引用回复卡片，表情替换为 👌。' }
-        ],
-        notionOut: { category: '行业研报与专业洞察', tags: ['电池护照', 'ESG', '架构参考'], status: 'PASS', tier: 'Direct-Multimodal' }
-      },
-      {
-        id: 'voice-memo',
-        title: '⑤ 30 秒中英混说语音',
-        tag: '原生音频',
-        emojiFlow: '👀 → 👌',
-        inputPreview: '用户发送：[32秒 OGG 语音] “刚才开会聊到 PPWR 包装法规的 EPR 申报节点...”',
-        steps: [
-          { node: 'node-entry', status: 'active', label: 'Webhook 接单贴 👀', detail: '收到 voice 消息，立刻贴 👀。' },
-          { node: 'node-modal-check', status: 'active', label: '识别为 Voice 语音', detail: '读取 message.voice.file_id 与 audio/ogg MIME 类型。' },
-          { node: 'node-multimodal', status: 'ok', label: '免 Whisper 直传 Gemini', detail: '下载 OGG 音频，并将音频数据交给 Gemini 分析。' },
-          { node: 'node-gemini-ok', status: 'ok', label: '提炼语音摘要和建议标签', detail: '提取语音核心要点，匹配 PPWR、EPR 等建议标签。' },
-          { node: 'node-out-ok', status: 'ok', label: '语音归档，表情变 👌', detail: '写入 Notion（InputType=Voice），原消息表情替换为 👌。' }
-        ],
-        notionOut: { category: '行业研报与专业洞察', tags: ['PPWR', '法规合规', 'EPR'], status: 'PASS', tier: 'Direct-Multimodal' }
-      },
-      {
-        id: 'batch-forward',
-        title: '⑥ 批量转发 5 条防漏检',
-        tag: '表情巡检',
-        emojiFlow: '👀 → 👌/👍/无',
-        inputPreview: '用户连续转发 5 条消息（3 条新文章 + 1 条重复链接 + 1 条因网络丢包未达 Webhook）',
-        steps: [
-          { node: 'node-entry', status: 'active', label: '逐条秒贴 👀', detail: '到达 Webhook 的 4 条消息立刻各自贴上 👀；第 5 条未到达则保持“无表情”。' },
-          { node: 'node-dedup', status: 'active', label: '第 4 条命中去重', detail: '重复链接直接走去重分支，不浪费抓取和 Token。' },
-          { node: 'node-out-ok', status: 'ok', label: '3 条新文章变 👌', detail: '各自附带 reply_parameters 精准引用对应原消息回复卡片。' },
-          { node: 'node-out-dup', status: 'active', label: '去重变 👍，漏检一眼可见', detail: '第 4 条变 👍；用户向上扫一眼聊天记录，发现第 5 条没有任何表情，1 秒定位漏检并补发。' }
-        ],
-        notionOut: { category: '批量状态汇总', tags: ['3条👌新归档', '1条👍去重', '1条无表情待补发'], status: 'PASS', tier: 'Batch-Tracked' }
-      },
-      {
-        id: 'suggested-tags',
-        title: '⑦ 建议标签高优先级参考',
-        tag: '标签融合',
-        emojiFlow: '👀 → 👌',
-        inputPreview: '用户发送：一篇关于欧盟电池护照与自动化合规工具的深度长文',
-        steps: [
-          { node: 'node-entry', status: 'active', label: 'Webhook 接单贴 👀', detail: '秒贴 👀 进入流水线。' },
-          { node: 'node-tier1', status: 'active', label: '正常抓取正文', detail: '通过对应渠道获取完整正文。' },
-          { node: 'node-gemini-ok', status: 'ok', label: '注入「建议标签」上下文', detail: 'Prompt 带入 Notion 配置的建议标签（如 电池护照、EPR合规、必看长文），语义命中后优先放入，同时 AI 自主补充“数字产品护照”。' },
-          { node: 'node-out-ok', status: 'ok', label: '融合打标入库 👌', detail: '单字段 tags 简洁输出，既贴合个人标签体系，又保留 AI 的灵活扩展能力。' }
-        ],
-        notionOut: { category: '行业研报与专业洞察', tags: ['电池护照', 'EPR合规', '深度长文', '数字产品护照'], status: 'PASS', tier: 'Tier2-Chain' }
-      },
-      {
-        id: 'ai-down-level3',
-        title: '⑧ Gemini 双模型全挂保底',
-        tag: 'AI_PENDING',
-        emojiFlow: '👀 → 🤔',
-        inputPreview: '场景模拟：GEMINI_API_KEY 配额耗尽或 60s 连续超时',
-        steps: [
-          { node: 'node-entry', status: 'active', label: 'Webhook 接单贴 👀', detail: '收到消息秒贴 👀。' },
-          { node: 'node-tier1', status: 'active', label: '正文抓取成功', detail: '原文标题与正文已完整拿到。' },
-          { node: 'node-gemini-fallback', status: 'err', label: '主备模型均失败 → Level 3 兜底', detail: 'gemini-3.8-flash 与 gemini-3.5-flash-lite 均超时/报错；不再直接丢弃，自动构造安全元数据（使用兜底分类，状态标记 AI_PENDING 并加入待整理标签）。' },
-          { node: 'node-out-warn', status: 'warn', label: '原文照常入库，表情变 🤔', detail: '归档已经取得的原始素材，并贴 🤔 提醒后续复核。' }
-        ],
-        notionOut: { category: '技术工具与开源（兜底首位）', tags: ['待整理', 'AI_PENDING'], status: 'AI_PENDING', tier: 'Level3-Fallback' }
-      }
-    ];
-
-    const CHANNELS_DATA = [
-      { tier: 'Tier 1', tierClass: 'bg-emerald-100 text-emerald-800', name: 'GitHub REST API', env: '公开资源可匿名', cost: '按 GitHub API 限额', desc: '仓库 / 文件 / Issue / PR / Release。原文与供模型分析的精选评论分开处理。', platforms: ['all', 'github'] },
-      { tier: 'Tier 1', tierClass: 'bg-emerald-100 text-emerald-800', name: 'GitHub Discussions GraphQL', env: '需 GITHUB_TOKEN', cost: '当前待配置', desc: '读取仓库 Discussion 主帖、答案、评论和回复。令牌缺失或接口失败时走通用抓取回退。', platforms: ['all', 'github'] },
-      { tier: 'Tier 1', tierClass: 'bg-emerald-100 text-emerald-800', name: 'FxTwitter API', env: '无', cost: '完全免费', desc: 'X/Twitter 单条推文与长文 Article 首选（15s 超时，失败走通用链）。', platforms: ['all', 'x'] },
-      { tier: 'Tier 1', tierClass: 'bg-emerald-100 text-emerald-800', name: 'V2EX 公开 API', env: '无', cost: '免费 120次/h', desc: '主帖 + 热门回复；隐藏节点自动降级。', platforms: ['all', 'v2ex'] },
-      { tier: 'Tier 1', tierClass: 'bg-emerald-100 text-emerald-800', name: 'Reddit OAuth → .json', env: 'REDDIT_CLIENT_ID / SECRET', cost: '免费', desc: '先走官方 OAuth（401 自动续期），次选 .json，失败转通用链。', platforms: ['all', 'reddit'] },
-      { tier: 'Tier 1', tierClass: 'bg-emerald-100 text-emerald-800', name: '微信直连（wechat_direct）', env: '无', cost: '免费', desc: '伪装微信移动端 UA 直连提取正文 + wsrv.nl 图片代理，自动识别验证页/删除页。', platforms: ['all', 'wechat'] },
-      { tier: 'Tier 2 #1', tierClass: 'bg-sky-100 text-sky-800', name: 'Tavily Extract', env: 'TAVILY_API_KEY', cost: '月度刷新免费额度', desc: '通用链第 1 位（优先消耗月度刷新额度），30s 超时返回 Markdown。', platforms: ['all', 'web', 'github', 'x', 'reddit', 'wechat'] },
-      { tier: 'Tier 2 #2', tierClass: 'bg-sky-100 text-sky-800', name: 'Firecrawl', env: 'FIRECRAWL_API_KEY', cost: '月度免费额度', desc: '通用链第 2 位，45s 超时，/v2 404 自动回退 /v1。', platforms: ['all', 'web', 'github', 'x', 'reddit', 'wechat'] },
-      { tier: 'Tier 2 #3', tierClass: 'bg-sky-100 text-sky-800', name: 'ZenRows（静态→JS渲染）', env: 'ZENROWS_API_KEY', cost: '静态 1 credit / JS 5 credits', desc: '通用链第 3 位，先静态尝试，遇 422/520 或静态结果未通过质量检查时，用 JS 渲染重试一次。', platforms: ['all', 'web', 'github', 'x', 'reddit', 'wechat'] },
-      { tier: 'Tier 2 #4', tierClass: 'bg-sky-100 text-sky-800', name: 'Jina Reader', env: '可选 JINA_API_KEY / JINA_TOKEN_BUDGET', cost: '超出配置预算时回退', desc: '通用链第 4 位，清理指定网页元素并保留图片链接。预算仅在配置后生效。', platforms: ['all', 'web', 'github', 'x', 'reddit', 'wechat'] },
-      { tier: 'Tier 2 #5', tierClass: 'bg-sky-100 text-sky-800', name: '直连 HTML（httpx + BS4）', env: '无', cost: '完全免费', desc: '通用链第 5 位，20s 超时，配合质量守门员拦截反爬壳页。', platforms: ['all', 'web', 'github', 'x', 'reddit'] },
-      { tier: 'Tier 3', tierClass: 'bg-amber-100 text-amber-800', name: 'Gemini URL Context', env: 'GEMINI_API_KEY', cost: 'URL Context 按模型输入计费', desc: 'Tier 1+2 全败时触发，使用 URL Context 核验并提取原始网页。', platforms: ['all', 'web', 'github', 'x', 'reddit', 'v2ex', 'wechat'] },
-      { tier: 'Tier 4', tierClass: 'bg-slate-200 text-slate-800', name: 'Notion 收件箱兜底（Raw Inbox）', env: 'NOTION_TOKEN', cost: '免费', desc: '私有库/付费墙/死链终极兜底：保留原始 URL、批注与失败日志，贴 🤔 提醒。', platforms: ['all', 'web', 'github', 'x', 'reddit', 'v2ex', 'wechat'] }
-    ];
-
-    const PLATFORM_ROUTES = {
-      all: { title: '全部抓取与保底渠道', chain: 'Tier 1 专用接口 → Tier 2 五渠道通用链（Tavily → Firecrawl → ZenRows → Jina → 直连）→ Tier 3 Gemini 联网 → Tier 4 兜底入库' },
-      github: { title: 'GitHub 链接抓取路径', chain: '仓库 / Issue / PR / Release 用 REST。Discussions 有令牌时用 GraphQL。接口不可用时走通用抓取 → Gemini URL Context → 原始素材留档。' },
-      wechat: { title: '微信公众号降级路径', chain: '微信移动端直连（识别删除/验证页 + wsrv.nl 代理）→ Tavily → Firecrawl → ZenRows → Jina → Gemini 联网 → 收件箱兜底' },
-      x: { title: 'X / Twitter 降级路径', chain: 'FxTwitter API（推文/引用/长文）→ Tavily → Firecrawl → ZenRows → Jina → 直连 → Gemini 联网 → 收件箱兜底' },
-      reddit: { title: 'Reddit 降级路径', chain: 'Reddit OAuth → Reddit .json → Tavily → Firecrawl → ZenRows → Jina → 直连 → Gemini 联网 → 收件箱兜底' },
-      v2ex: { title: 'V2EX 降级路径', chain: 'V2EX 公开 API（主帖和评论）→ 通用抓取链 → Gemini 联网 → 收件箱兜底。已确认需登录时直接保留链接。' },
-      web: { title: '通用网页降级路径', chain: 'Tavily → Firecrawl → ZenRows（静态→JS）→ Jina → httpx 直连 → Gemini URL Context → 收件箱兜底' }
-    };
-
-    const REAL_CATEGORIES = [
-      {
-        name: '技术工具与开源',
-        pool: '[AI Agent, 自动化, 爬虫抓取, 云原生, 开源项目, Python, 效率工具, MCP]',
-        suggested: ['工作流自动化', '本地部署', '必试工具'],
-        presets: {
-          match: '这是一个支持本地部署的 Python 开源项目，可以通过 MCP 串联 Telegram 和 Notion 实现工作流自动化，非常实用，属于必试工具。',
-          partial: 'marimo 是一个纯 Python 存储的响应式 Notebook 工具，支持本地部署，适合做数据分析与可视化应用。',
-          none: 'Rust 编写的极速命令行文件检索工具 fd，支持正则匹配与彩色高亮，替代传统 find 命令。'
-        }
-      },
-      {
-        name: '行业研报与专业洞察',
-        pool: '[ESG, 法规合规, 供应链, 碳中和, 电池行业, 欧洲市场, 深度长文]',
-        suggested: ['电池护照', 'EPR合规', '匈牙利基地'],
-        presets: {
-          match: '欧盟新电池法实施细则更新：2027 年电池护照（DPP）强制字段公布，涵盖供应链碳足迹与 EPR合规申报，对欧洲电池工厂（含匈牙利基地）有直接影响。',
-          partial: '欧盟委员会发布 2026 年电池护照数据结构草案，明确了回收材料比例与二维码追溯规范。',
-          none: '2026 年全球光伏组件价格走势与东南亚产能出海分析报告，重点讨论了关税壁垒变化。'
-        }
-      },
-      {
-        name: '社媒观点与灵感',
-        pool: '[产品思维, 行业观察, 个人成长, 争议讨论, 灵感备忘]',
-        suggested: ['AI产品设计', '反常识视角', '金句摘录'],
-        presets: {
-          match: '一条 X 热帖提出反常识视角：好的 AI产品设计不是把对话框做得更复杂，而是把自动化藏在无缝交互背后，里面有几句金句摘录非常透彻。',
-          partial: '关于独立开发者如何做 AI产品设计的 Reddit 高赞讨论，大家对订阅制与买断制存在明显争议。',
-          none: '早起冥想和番茄钟结合的个人时间管理实验记录，持续 30 天后的注意力变化观察。'
-        }
-      },
-      {
-        name: '生活与休闲参考',
-        pool: '[旅行, 美食, 运动户外, 摄影, 书影音, 好物清单]',
-        suggested: ['精品咖啡', '潜水攻略', '攀岩装备'],
-        presets: {
-          match: '东南亚海岛潜水攻略整理：包含行程避坑、水下摄影技巧，还顺便推荐了当地两家必打卡的精品咖啡馆。',
-          partial: '布达佩斯多瑙河畔三家手冲精品咖啡馆实测对比，附豆单风味与价格参考。',
-          none: '周末轻量化徒步双肩包横评，对比了 25L 容量下四款背包的背负系统与防雨性能。'
-        }
-      },
-      {
-        name: '薅羊毛集合',
-        pool: '[限时免费, 优惠券, 返现, 信用卡活动, 新人福利, 会员试用, 云服务额度, 实物羊毛]',
-        suggested: ['云免费额度', '开发者福利', '长期有效'],
-        presets: {
-          match: 'Google Cloud Run 永久免费层与 GitHub 学生/开源开发者福利汇总，属于长期有效的云免费额度，无需绑付费计划即可跑轻量服务。',
-          partial: '某云厂商推出每月 1,000 次免费网页抓取 API，适合个人项目白嫖云免费额度。',
-          none: '招行信用卡周五餐饮五折券领取攻略，限本周五上午 10 点限量抢购。'
-        }
-      }
-    ];
-
-    // ==================== STATE ====================
-    let activeTab = 'status';
-    let activeStageId = 'stage1';
-    let activeScenarioId = 'github-ok';
-    let currentStepIndex = 99; // 99 means show all steps
-    let activePlatform = 'all';
-    let activeCatIndex = 0;
-
-    // ==================== TAB SWITCHING ====================
-    function switchTab(tabId) {
-      activeTab = tabId;
-      ['status', 'flow', 'tree', 'channels', 'tags'].forEach(t => {
-        const btn = document.getElementById('tab-' + t);
-        const view = document.getElementById('view-' + t);
-        btn.setAttribute('aria-pressed', String(t === tabId));
-        if (t === tabId) {
-          btn.classList.remove('tab-btn-inactive', 'border-slate-200');
-          btn.classList.add('tab-btn-active', 'border-slate-700');
-          view.classList.remove('hidden');
-        } else {
-          btn.classList.remove('tab-btn-active', 'border-slate-700');
-          btn.classList.add('tab-btn-inactive', 'border-slate-200');
-          view.classList.add('hidden');
-        }
-      });
+  <section id="setup" class="guide section"><div class="wrap guide-grid">
+    <div><p class="eyebrow"><span class="rule"></span>自部署</p><h2>搭起自己的 Clipper。</h2>
+      <p class="sub">准备 Telegram Bot 和一个已授权的 Notion 父页面。可以先在本机运行，也可以把服务部署到 Google Cloud Run。</p>
+      <div class="actions"><a class="btn primary" href="https://github.com/wu0ming/tg-notion-clipper#快速配置与部署">中文部署指南</a><a class="text-link" lang="en" href="https://github.com/wu0ming/tg-notion-clipper/blob/main/README.en.md">English guide</a></div>
+    </div>
+    <ol class="setup">
+      <li><strong>连接 Telegram 和 Notion</strong><p>从 <code>.env.example</code> 建立自己的配置，填写令牌、用户白名单和 Notion 父页面。</p></li>
+      <li><strong>定义归档位置和分类</strong><p>运行 <code>python setup_notion.py</code> 初始化归档库。在 Notion 中配置分类与标签，给 Bot 发 <code>/reload</code> 刷新。</p></li>
+      <li><strong>发送第一条，检查结果</strong><p>转发一条素材给 Bot，检查回执和归档页。电脑端可安装<a href="https://github.com/wu0ming/tg-notion-clipper/blob/main/browser/tg-notion-clipper.user.js">配套脚本</a>，再用 <code>/clipkey</code> 配对。</p></li>
+    </ol>
+  </div>
+    <div class="questions wrap" aria-label="归档与用量说明">
+      <details><summary>整理视频需要把整段交给付费模型吗？</summary><p>指令归档优先使用已有的字幕、章节或指定时间，再按需截取画面。截图和短视频的数量可以限制。素材权限和可用的定位依据会影响最终结果。</p></details>
+      <details><summary>归档成功后，可以在哪里找回资料？</summary><p>打开 Bot 回执中的 Notion 页面即可查看。也可以用 <code>/recent</code> 看最近收藏，或用 <code>/find</code> 按关键词找回笔记。</p></details>
+      <details><summary>转发消息和个人批注怎样区分？</summary><p>Bot 会读取 Telegram 提供的转发来源。转来的文字保留为来源内容，你自己补充的话单独记录，回看时可以分清两者。</p></details>
+    </div>
+  </section>
+</main>
+<footer class="footer wrap">
+  <div><a href="#main" class="wordmark" aria-label="回到页面顶部"><i class="mark" aria-hidden="true"></i>Clipper</a><p class="license">tg-notion-clipper · PolyForm Noncommercial 1.0.0</p></div>
+  <nav class="foot-links" aria-label="项目资源"><a href="architecture-v23.html">旧版架构演示</a><a href="https://github.com/wu0ming/tg-notion-clipper/blob/main/docs/PRIVACY_AND_SECURITY.md">隐私说明</a><a href="https://github.com/wu0ming/tg-notion-clipper/blob/main/LICENSE">非商用许可</a><a href="https://github.com/wu0ming/tg-notion-clipper/issues">GitHub Issues</a></nav>
+</footer>
+<noscript><p class="wrap">此页静态内容可以直接阅读。启用 JavaScript 可切换案例，或<a href="media/desk-light.mp4">直接播放演示样片</a>。</p></noscript>
+<script>
+  'use strict';
+  const shots = [
+    {start:0, end:3, name:'自然光', src:'media/desk-day.webp'},
+    {start:3, end:6, name:'阅读暖光', src:'media/desk-reading.webp'},
+    {start:6, end:9, name:'夜灯', src:'media/desk-night.webp'}
+  ];
+  const requests = {
+    reading:{title:'书桌布光 · 阅读暖光', desc:'「未来的家」 / 灯光布置 · 按章节定位，保留原片截图。', matches:[1]},
+    all:{title:'书桌布光 · 三种光线', desc:'「未来的家」 / 灯光布置 · 根据原片章节，按时间顺序整理。', matches:[0,1,2]},
+    unknown:{title:'书桌布光 · 待定位', desc:'样片的章节中没有「彩色灯带」的记录。', matches:[]}
+  };
+  const categories = {
+    home:{title:'未来的家', scope:'探家视频、照明方案、收纳布局', tags:['软装','好点子','现代'], use:'装修前把喜欢的细节筛出来，带给设计师。'},
+    training:{title:'训练笔记', scope:'动作教学、练习记录、体能训练资料', tags:['动作分解','关键帧','待复习'], use:'练习前按动作找回原片和自己的批注。'},
+    tools:{title:'工具箱', scope:'软件工具、浏览器扩展、开源项目', tags:['浏览器','自动化','待试用'], use:'遇到类似问题，从试用清单里找到之前收藏的工具。'}
+  };
+  const byId = id => document.getElementById(id);
+  const buttons = key => Array.from(document.querySelectorAll('[data-' + key + ']'));
+  const stamp = sec => '00:' + String(sec).padStart(2,'0');
+  function mark(key, selected) {
+    buttons(key).forEach(button => button.setAttribute('aria-pressed', String(button.dataset[key] === selected)));
+  }
+  const player = byId('player');
+  const poster = byId('poster');
+  let selectedShot = 1;
+  let startAtSelection = false;
+  function showShot(index) {
+    selectedShot = index;
+    const shot = shots[index];
+    poster.src = shot.src;
+    poster.alt = '样片实帧：' + shot.name;
+    byId('hero-current').textContent = stamp(shot.start) + ' · ' + shot.name;
+    mark('shot',String(index));
+  }
+  buttons('shot').forEach(button => button.addEventListener('click', () => {
+    player.pause();
+    player.hidden = true;
+    poster.hidden = false;
+    showShot(Number(button.dataset.shot));
+    startAtSelection = true;
+    byId('play-label').textContent = '播放此处';
+  }));
+  byId('play').addEventListener('click', async () => {
+    if (!player.hidden && !player.paused) { player.pause(); return; }
+    const starting = player.hidden || player.ended;
+    player.hidden = false;
+    poster.hidden = true;
+    if (starting) {
+      player.currentTime = startAtSelection ? shots[selectedShot].start : 0;
+      startAtSelection = false;
     }
-
-    document.querySelectorAll('.tab-btn').forEach(btn => {
-      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    try { await player.play(); }
+    catch { byId('play-label').textContent = '重试播放'; }
+  });
+  player.addEventListener('play', () => { byId('play-label').textContent = '暂停'; });
+  player.addEventListener('pause', () => { byId('play-label').textContent = player.ended ? '重新播放' : '继续播放'; });
+  player.addEventListener('ended', () => { byId('play-label').textContent = '重新播放'; });
+  player.addEventListener('timeupdate', () => {
+    if (!player.hidden) showShot(Math.min(2, Math.floor(player.currentTime / 3)));
+  });
+  function renderArchive(key) {
+    const entry = requests[key];
+    mark('request',key);
+    byId('archive-status').textContent = entry.matches.length ? '已定位' : '待补证据';
+    byId('archive-title').textContent = entry.title;
+    byId('archive-desc').textContent = entry.desc;
+    byId('pending').hidden = Boolean(entry.matches.length);
+    const rows = entry.matches.map(index => {
+      const shot = shots[index];
+      const row = document.createElement('li');
+      row.className = 'result';
+      const image = document.createElement('img');
+      image.src = shot.src; image.alt = shot.name + '片段实帧';
+      image.width = 120; image.height = 76;
+      const details = document.createElement('div');
+      const time = document.createElement('span');
+      time.className = 'time'; time.textContent = stamp(shot.start) + ' – ' + stamp(shot.end);
+      const title = document.createElement('b'); title.textContent = shot.name;
+      details.append(time,title); row.append(image,details);
+      return row;
     });
-
-    // ==================== VIEW 1: DATA FLOW ====================
-    function renderFlowStages() {
-      const grid = document.getElementById('flow-stages-grid');
-      grid.innerHTML = FLOW_STAGES.map(s => {
-        const isActive = s.id === activeStageId;
-        return `
-          <button type="button" data-stage="${s.id}" class="stage-btn stage-card text-left rounded-xl border-2 p-3.5 cursor-pointer ${isActive ? 'stage-active border-sky-600' : 'border-slate-200 bg-white'}">
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-bold px-2 py-0.5 rounded bg-slate-900 text-white">STEP ${s.num}</span>
-              <span class="text-xs font-medium text-sky-700 bg-sky-50 px-2 py-0.5 rounded-full border border-sky-100">${s.badge}</span>
-            </div>
-            <div class="text-sm font-bold text-slate-900 mt-2.5">${s.title}</div>
-            <div class="text-xs text-slate-500 mt-1 line-clamp-2">${s.summary}</div>
-            <div class="text-[11px] font-mono text-slate-400 mt-2 pt-2 border-t border-slate-100 truncate">${s.file}</div>
-          </button>
-        `;
-      }).join('');
-
-      grid.querySelectorAll('.stage-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          activeStageId = btn.dataset.stage;
-          renderFlowStages();
-          renderFlowDetail();
-        });
-      });
-    }
-
-    function renderFlowDetail() {
-      const stage = FLOW_STAGES.find(s => s.id === activeStageId) || FLOW_STAGES[0];
-      const panel = document.getElementById('flow-detail-panel');
-      panel.innerHTML = `
-        <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div class="flex items-center gap-2 mb-2.5">
-            <span class="w-2.5 h-2.5 rounded-full bg-rose-500"></span>
-            <h3 class="text-sm font-bold text-slate-900">适用范围</h3>
-          </div>
-          <p class="text-xs sm:text-sm text-slate-600 leading-relaxed whitespace-pre-line">${stage.scope}</p>
-        </div>
-
-        <div class="bg-white rounded-2xl border border-sky-200 p-5 shadow-sm">
-          <div class="flex items-center justify-between mb-2.5">
-            <div class="flex items-center gap-2">
-              <span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
-              <h3 class="text-sm font-bold text-slate-900">当前行为</h3>
-            </div>
-            <span class="text-xs font-mono text-sky-700 bg-sky-50 px-2 py-0.5 rounded">${stage.file}</span>
-          </div>
-          <p class="text-xs sm:text-sm text-slate-700 leading-relaxed whitespace-pre-line">${stage.behavior}</p>
-        </div>
-
-        <div class="bg-slate-900 rounded-2xl p-5 shadow-sm text-slate-100">
-          <div class="flex items-center justify-between mb-2.5">
-            <h3 class="text-sm font-bold text-sky-300">本阶段关键数据载荷</h3>
-            <span class="text-xs text-slate-400">STEP ${stage.num}</span>
-          </div>
-          <pre class="code-box text-xs leading-relaxed text-slate-200 whitespace-pre-wrap overflow-x-auto">${stage.payload}</pre>
-        </div>
-      `;
-    }
-
-    // ==================== VIEW 2: DECISION TREE ====================
-    const ALL_TREE_NODES = [
-      'node-entry', 'node-modal-check', 'node-multimodal', 'node-dedup',
-      'node-tier1', 'node-tier2', 'node-tier3', 'node-tier4',
-      'node-gemini-ok', 'node-gemini-fallback', 'node-out-ok', 'node-out-warn', 'node-out-dup'
-    ];
-
-    function renderScenarioButtons() {
-      const container = document.getElementById('scenario-buttons');
-      container.innerHTML = SCENARIOS.map(sc => {
-        const active = sc.id === activeScenarioId;
-        return `
-          <button type="button" data-scenario="${sc.id}" class="sc-btn text-left rounded-xl border p-3 cursor-pointer transition ${active ? 'border-sky-600 bg-sky-50 ring-2 ring-sky-200' : 'border-slate-200 bg-white hover:bg-slate-50'}">
-            <div class="flex items-center justify-between gap-1">
-              <span class="text-xs font-bold text-slate-900 truncate">${sc.title}</span>
-              <span class="text-[11px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">${sc.emojiFlow}</span>
-            </div>
-            <div class="text-[11px] text-sky-700 font-medium mt-1">${sc.tag}</div>
-          </button>
-        `;
-      }).join('');
-
-      container.querySelectorAll('.sc-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          activeScenarioId = btn.dataset.scenario;
-          currentStepIndex = 99;
-          renderScenarioButtons();
-          renderDecisionTreeState();
-        });
-      });
-    }
-
-    function renderDecisionTreeState() {
-      const sc = SCENARIOS.find(s => s.id === activeScenarioId) || SCENARIOS[0];
-      const maxIdx = Math.min(currentStepIndex, sc.steps.length - 1);
-      const visibleSteps = sc.steps.slice(0, maxIdx + 1);
-      const activeNodeMap = {};
-      visibleSteps.forEach(st => { activeNodeMap[st.node] = st.status; });
-
-      ALL_TREE_NODES.forEach(nid => {
-        const el = document.getElementById(nid);
-        if (!el) return;
-        el.classList.remove('tree-node-active', 'tree-node-ok', 'tree-node-warn', 'tree-node-err', 'tree-node-dim');
-        const st = activeNodeMap[nid];
-        if (!st) {
-          el.classList.add('tree-node-dim');
-        } else if (st === 'ok') {
-          el.classList.add('tree-node-ok');
-        } else if (st === 'warn') {
-          el.classList.add('tree-node-warn');
-        } else if (st === 'err') {
-          el.classList.add('tree-node-err');
-        } else {
-          el.classList.add('tree-node-active');
-        }
-      });
-
-      const tracePanel = document.getElementById('scenario-trace-panel');
-      tracePanel.innerHTML = `
-        <div class="bg-slate-900 text-white rounded-xl p-4">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-semibold text-sky-400">当前推演场景 · ${sc.title}</span>
-            <span class="text-xs px-2 py-0.5 rounded-full bg-white/10 font-medium">表情变化：${sc.emojiFlow}</span>
-          </div>
-          <p class="text-xs sm:text-sm text-slate-200 mt-2">${sc.inputPreview}</p>
-        </div>
-
-        <div class="bg-white rounded-xl border border-slate-200 p-4 space-y-2.5 flex-1">
-          <div class="flex items-center justify-between">
-            <h3 class="text-xs font-bold text-slate-700 uppercase tracking-wider">逐步执行轨迹（${visibleSteps.length} / ${sc.steps.length}）</h3>
-          </div>
-          <ol class="space-y-2">
-            ${visibleSteps.map((st, idx) => {
-              const dotColor = st.status === 'ok' ? 'bg-emerald-500' : st.status === 'warn' ? 'bg-amber-500' : st.status === 'err' ? 'bg-rose-500' : 'bg-sky-500';
-              return `
-                <li class="flex gap-2.5 text-xs">
-                  <span class="w-5 h-5 rounded-full ${dotColor} text-white flex items-center justify-center font-bold shrink-0 mt-0.5">${idx + 1}</span>
-                  <div>
-                    <div class="font-semibold text-slate-900">${st.label}</div>
-                    <div class="text-slate-600 mt-0.5 leading-relaxed">${st.detail}</div>
-                  </div>
-                </li>
-              `;
-            }).join('')}
-          </ol>
-        </div>
-
-        <div class="bg-emerald-50/70 rounded-xl border border-emerald-200 p-4">
-          <div class="text-xs font-bold text-emerald-900 mb-2">最终 Notion 归档卡片预览</div>
-          <div class="grid grid-cols-2 gap-2 text-xs">
-            <div><span class="text-slate-500">分类：</span><span class="font-semibold text-slate-900">${sc.notionOut.category}</span></div>
-            <div><span class="text-slate-500">抓取层：</span><span class="font-mono font-semibold text-slate-900">${sc.notionOut.tier}</span></div>
-            <div><span class="text-slate-500">状态：</span><span class="font-semibold text-slate-900">${sc.notionOut.status}</span></div>
-            <div class="col-span-2 flex flex-wrap items-center gap-1.5 pt-1">
-              <span class="text-slate-500">标签：</span>
-              ${sc.notionOut.tags.map(t => `<span class="px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-emerald-800 font-medium">${t}</span>`).join('')}
-            </div>
-          </div>
-        </div>
-      `;
-    }
-
-    document.getElementById('btn-step-prev').addEventListener('click', () => {
-      const sc = SCENARIOS.find(s => s.id === activeScenarioId) || SCENARIOS[0];
-      if (currentStepIndex > sc.steps.length - 1) currentStepIndex = sc.steps.length - 1;
-      currentStepIndex = Math.max(0, currentStepIndex - 1);
-      renderDecisionTreeState();
-    });
-
-    document.getElementById('btn-step-next').addEventListener('click', () => {
-      const sc = SCENARIOS.find(s => s.id === activeScenarioId) || SCENARIOS[0];
-      if (currentStepIndex >= sc.steps.length - 1) {
-        currentStepIndex = 0;
-      } else {
-        currentStepIndex += 1;
-      }
-      renderDecisionTreeState();
-    });
-
-    document.getElementById('btn-step-all').addEventListener('click', () => {
-      currentStepIndex = 99;
-      renderDecisionTreeState();
-    });
-
-    // ==================== VIEW 3: CHANNELS MATRIX ====================
-    const PLATFORM_LABELS = [
-      { id: 'all', label: '全部服务' },
-      { id: 'github', label: 'GitHub' },
-      { id: 'wechat', label: '微信公众号' },
-      { id: 'x', label: 'X / Twitter' },
-      { id: 'reddit', label: 'Reddit' },
-      { id: 'v2ex', label: 'V2EX' },
-      { id: 'web', label: '通用网页' }
-    ];
-
-    function renderChannelsView() {
-      const filterContainer = document.getElementById('platform-filter-btns');
-      filterContainer.innerHTML = PLATFORM_LABELS.map(p => {
-        const active = p.id === activePlatform;
-        return `
-          <button type="button" data-plat="${p.id}" class="plat-btn px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer border ${active ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}">
-            ${p.label}
-          </button>
-        `;
-      }).join('');
-
-      filterContainer.querySelectorAll('.plat-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          activePlatform = btn.dataset.plat;
-          renderChannelsView();
-        });
-      });
-
-      const routeInfo = PLATFORM_ROUTES[activePlatform] || PLATFORM_ROUTES.all;
-      document.getElementById('platform-route-box').innerHTML = `
-        <div class="text-xs text-sky-400 font-semibold">${routeInfo.title}</div>
-        <div class="text-xs sm:text-sm text-slate-100 mt-1.5 leading-relaxed font-medium">${routeInfo.chain}</div>
-      `;
-
-      const filtered = CHANNELS_DATA.filter(c => c.platforms.includes(activePlatform));
-      document.getElementById('channels-table-body').innerHTML = filtered.map(c => `
-        <tr class="hover:bg-slate-50">
-          <td class="py-2.5 px-3 whitespace-nowrap"><span class="px-2 py-0.5 rounded text-xs font-semibold ${c.tierClass}">${c.tier}</span></td>
-          <td class="py-2.5 px-3 font-semibold text-slate-900">${c.name}</td>
-          <td class="py-2.5 px-3 font-mono text-xs text-slate-600">${c.env}</td>
-          <td class="py-2.5 px-3 text-slate-700">${c.cost}</td>
-          <td class="py-2.5 px-3 text-slate-600">${c.desc}</td>
-        </tr>
-      `).join('');
-    }
-
-    // ==================== VIEW 4: SUGGESTED TAGS SANDBOX ====================
-    function escapeTag(value) {
-      return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-    }
-
-    function initTagsPlayground() {
-      const sel = document.getElementById('tag-cat-select');
-      sel.innerHTML = REAL_CATEGORIES.map((c, i) => `<option value="${i}">${c.name}</option>`).join('');
-      sel.value = String(activeCatIndex);
-      document.getElementById('sample-clip-input').value = REAL_CATEGORIES[activeCatIndex].presets.match;
-      renderTagsSandbox();
-    }
-
-    function renderTagsSandbox() {
-      const cat = REAL_CATEGORIES[activeCatIndex];
-      const chipsEl = document.getElementById('suggested-tags-chips');
-      chipsEl.innerHTML = cat.suggested.length
-        ? cat.suggested.map((t, idx) => `
-            <button type="button" data-del-idx="${idx}" class="del-tag-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-indigo-50 text-indigo-800 border border-indigo-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 cursor-pointer">
-              <span>${escapeTag(t)}</span><span aria-hidden="true">×</span>
-            </button>
-          `).join('')
-        : '<span class="text-xs text-slate-400">暂无建议标签，AI 将完全依据默认标签池与正文打标</span>';
-
-      chipsEl.querySelectorAll('.del-tag-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const i = Number(btn.dataset.delIdx);
-          cat.suggested.splice(i, 1);
-          renderTagsSandbox();
-        });
-      });
-
-      const clipText = document.getElementById('sample-clip-input').value.trim();
-      const suggestedStr = cat.suggested.length ? cat.suggested.join('、') : '无';
-
-      // Build Prompt preview
-      document.getElementById('prompt-preview').textContent =
-`【分类规则 · ${cat.name}】
-- 用户建议标签（高优先级优先参考）：${suggestedStr}
-- 默认标签池参考：${cat.pool}
-
-【打标指令】
-1. 若素材内容与「用户建议标签」语义匹配，必须优先选用并放入 tags（避免另造同义词）；
-2. 由于用户建议标签数量较少，请勿局限于此，结合正文自主补充 1~2 个精准新标签；
-3. 最终输出单字段 tags: list[str]，控制在 2~5 个精炼标签。`;
-
-      // Simulate matching
-      const lowerText = clipText.toLowerCase();
-      const matchedSuggested = cat.suggested.filter(t => {
-        const clean = t.toLowerCase();
-        if (lowerText.includes(clean)) return true;
-        // simple semantic keyword heuristic for demo
-        if (clean.length >= 2 && lowerText.includes(clean.slice(0, 2))) return true;
-        return false;
-      });
-
-      // Extract pool matches + AI freeform additions
-      const poolItems = cat.pool.replace(/[\[\]]/g, '').split(',').map(s => s.trim()).filter(Boolean);
-      const aiExtras = [];
-      for (const p of poolItems) {
-        if (matchedSuggested.some(m => m.toLowerCase() === p.toLowerCase())) continue;
-        if (lowerText.includes(p.toLowerCase()) || (p.length >= 2 && lowerText.includes(p.slice(0, 2).toLowerCase()))) {
-          aiExtras.push(p);
-        }
-      }
-      // Guarantee at least 2 AI tags if total < 2
-      const fallbackExtras = ['核心要点', '深度参考', '实践案例'];
-      for (const fb of fallbackExtras) {
-        if (matchedSuggested.length + aiExtras.length >= 4) break;
-        if (!matchedSuggested.includes(fb) && !aiExtras.includes(fb)) {
-          aiExtras.push(fb);
-        }
-      }
-
-      const finalTags = [
-        ...matchedSuggested.map(t => ({ text: t, source: 'suggested' })),
-        ...aiExtras.map(t => ({ text: t, source: 'ai' }))
-      ].slice(0, 5);
-
-      document.getElementById('final-tags-result').innerHTML = finalTags.map(item => {
-        if (item.source === 'suggested') {
-          return `<span class="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-600 text-white shadow-sm">★ ${escapeTag(item.text)} <span class="text-[10px] opacity-80">(建议标签命中)</span></span>`;
-        }
-        return `<span class="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-medium bg-white text-slate-700 border border-slate-300">+ ${escapeTag(item.text)} <span class="text-[10px] text-slate-400">(AI 自主补充)</span></span>`;
-      }).join('');
-
-      document.getElementById('tag-logic-explanation').textContent = matchedSuggested.length
-        ? `本次内容命中了 ${matchedSuggested.length} 个你的建议标签（已优先加入），AI 又结合正文与默认标签池补充了 ${finalTags.length - matchedSuggested.length} 个标签，兼顾个人体系一致性与灵活性。`
-        : `本次内容未与你的建议标签语义匹配，AI 未强行硬套，而是基于正文与默认标签池自主生成了 ${finalTags.length} 个精准标签。`;
-    }
-
-    document.getElementById('tag-cat-select').addEventListener('change', (e) => {
-      activeCatIndex = Number(e.target.value);
-      document.getElementById('sample-clip-input').value = REAL_CATEGORIES[activeCatIndex].presets.match;
-      renderTagsSandbox();
-    });
-
-    document.getElementById('btn-add-tag').addEventListener('click', () => {
-      const inp = document.getElementById('new-suggested-tag');
-      const val = inp.value.trim().replace(/^#/, '');
-      if (!val) return;
-      const cat = REAL_CATEGORIES[activeCatIndex];
-      if (!cat.suggested.includes(val)) {
-        cat.suggested.push(val);
-      }
-      inp.value = '';
-      renderTagsSandbox();
-    });
-
-    document.getElementById('new-suggested-tag').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        document.getElementById('btn-add-tag').click();
-      }
-    });
-
-    document.getElementById('sample-clip-input').addEventListener('input', renderTagsSandbox);
-
-    document.getElementById('btn-preset-match').addEventListener('click', () => {
-      document.getElementById('sample-clip-input').value = REAL_CATEGORIES[activeCatIndex].presets.match;
-      renderTagsSandbox();
-    });
-    document.getElementById('btn-preset-partial').addEventListener('click', () => {
-      document.getElementById('sample-clip-input').value = REAL_CATEGORIES[activeCatIndex].presets.partial;
-      renderTagsSandbox();
-    });
-    document.getElementById('btn-preset-none').addEventListener('click', () => {
-      document.getElementById('sample-clip-input').value = REAL_CATEGORIES[activeCatIndex].presets.none;
-      renderTagsSandbox();
-    });
-
-    // ==================== INIT ====================
-    renderFlowStages();
-    renderFlowDetail();
-    renderScenarioButtons();
-    renderDecisionTreeState();
-    renderChannelsView();
-    initTagsPlayground();
-  </script>
+    byId('result').replaceChildren(...rows);
+  }
+  buttons('request').forEach(button => button.addEventListener('click', () => renderArchive(button.dataset.request)));
+  buttons('rule').forEach(button => button.addEventListener('click', () => {
+    const key = button.dataset.rule;
+    const rule = categories[key];
+    mark('rule',key);
+    byId('rule-title').textContent = rule.title;
+    byId('rule-scope').textContent = rule.scope;
+    byId('rule-use').textContent = rule.use;
+    byId('rule-tags').replaceChildren(...rule.tags.map(name => {
+      const tag = document.createElement('span'); tag.className = 'tag'; tag.textContent = name; return tag;
+    }));
+  }));
+</script>
 </body>
 </html>
