@@ -348,6 +348,9 @@ async def _fetch_bilibili_asset(client: httpx.AsyncClient, url: str) -> VideoAss
     except Exception as exc:
         asset.access_status = "FALLBACK"
         asset.note = f"B站信息获取失败：{type(exc).__name__}"
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        log.warning("B站视频信息获取失败：url=%s vid=%s exc=%s status=%s",
+                    url, vid, type(exc).__name__, status)
         return asset
 
     asset.player_cid = cid

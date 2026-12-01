@@ -26,6 +26,18 @@
 
 本次用原始分享短链、空缓存和“针对膝盖弹响的四个关键动作，附截图和短视频”实跑。默认路径在开发运行机用时 56.42 秒，生成 4 张 JPEG 和 4 段静音 MP4，没有调用生成式模型。四个自动定位起点与上表相符。截图来自 03:13、03:24、03:38 和 04:01。完整演示结束点和动作标准名称由人工复核；默认 OCR 对“蹲起”出现错字。单片结果用于回归，未测生产 Telegram 延迟和 Notion 账户写入耗时。
 
+## 云端已知限制（2026-12-01 真实联测记录）
+
+- **云端不启用语音转写。** `faster-whisper` 仅是 `video_local.py` 本机命令行工具的可选依赖（见 `requirements-local-asr.txt`），默认云端镜像（`Dockerfile`）不安装该依赖、不打包模型权重，`deploy.ps1` 也不设置 `VIDEO_ASR_MODEL`。这是刻意的资源取舍：个人免费额度下，1 vCPU / 1 GiB 的 Cloud Run 实例叠加语音转写容易导致内存不足、CPU 排队和超时风险上升。无字幕、无法引用章节、也没有画面文字时，云端请求会停在 `PARTIAL`/`FALLBACK`，仅保留来源与指令，不会自动转写语音；需要语音转写时改用本机 `video_local.py --model ...`（见下文"在电脑上处理本地视频"）。
+- **B 站视频流在 Cloud Run us-central1 不总是可读。** 2026-12-01 用同一条真实短链（`BV1zT421i7NG`）对已部署的候选版本（修订 `tg-notion-clipper-00016-nxl`）做过两次真实 Telegram webhook 请求：
+  - 第一次：B 站公开元数据接口（`api.bilibili.com/x/web-interface/view`）与播放页兜底均失败（`HTTPStatusError`），状态降级为 `FALLBACK`。
+  - 第二次（约 1.5 小时后）：元数据获取成功（拿到标题），但官方 `playurl` 接口与 `yt-dlp` 均未返回可用的候选视频流，`download_source` 正常返回"来源暂未提供可读取的低清直链"，状态为 `PARTIAL`。
+  - 两次均未命中公开字幕或章节，且输入指令（"四个关键动作"）未给出具体时间码，所以也没有走时间码直达路径。
+  - 对照：本文档上方"一条真实样例"的 56.42 秒成功记录是在**本机、国内网络环境**下跑的（`video_local.py` 读本地文件），与 Cloud Run 的云端出口 IP 环境不是同一条路径，不能作为云端表现的参考。
+  - 旧版文档曾提到"B站公开视频与 Telegram 本地上传视频不受 YouTube 机房 IP 限制"，候选分支的 README 改写后移除了这句话；但本次真实测试表明 Cloud Run 访问 B 站视频流确实可能失败（元数据接口可能也不稳定），这条限制目前看来并未解决，只是未再写明，这里予以补充记录。
+  - 排查时发现 `video_pipeline.py`（B 站元数据获取失败分支）与 `video_archive_writer.py`（`prepare_video` 整体兜底分支）原本在降级为 `FALLBACK`/`PARTIAL` 时不写任何日志，Cloud Run 日志里完全看不到这类失败；已在这两处补充 `log.warning`（只加日志，不改返回值和业务逻辑），修订 `tg-notion-clipper-00016-nxl` 已包含此修复，后续同类失败可以在日志里直接看到异常类型与状态码。
+  - **补充证据与"超预算"验收项未能完成**：后续排查确认该失败的具体状态码是 **HTTP 412（Precondition Failed）**——国内站点反爬/风控体系典型的"识别到异常流量、主动拒绝"响应，比"随机网络抖动"更像是针对云端机房 IP 的定向限制。同一天内连续 6 次真实 webhook 请求中，B 站元数据接口仅成功 1 次（约 17%），具有随机性。曾尝试通过临时将 `VIDEO_MAX_DURATION_SEC` 调到 1 秒来验证"超预算"分支的行为，但 `video_pipeline.py` 的 `_fetch_bilibili_asset` 在元数据获取失败时把 `duration_sec` 留在默认值 0，而 `analyze_instruction_video` 对"时长未知"和"时长超出预算"走的是同一条判断（`0 < duration_sec <= limits.duration` 为假）与同一条提示文案，两种原因在 Notion 记录里无法区分；加上元数据接口本身就不稳定，这条验收项**未能用真实 B 站链接完成验证**，已将测试配置改回默认值 `VIDEO_MAX_DURATION_SEC=900` 并重新部署（修订 `tg-notion-clipper-00018-gvg`）。后续如需验证超预算分支，建议改用本机 `video_local.py` 配合一个已知时长超限的本地视频文件，绕开 B 站接口的不稳定性。
+
 ## 个人部署与降级
 
 | 配置 | 工作方式与适用边界 |

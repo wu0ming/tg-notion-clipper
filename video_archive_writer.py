@@ -1,5 +1,6 @@
 """Bind a Telegram user's request to its source and attach verified video evidence to Notion."""
 from dataclasses import dataclass
+import logging
 import re
 from urllib.parse import urlsplit
 
@@ -15,6 +16,8 @@ from utils import build_video_step_blocks, detect_source, extract_url, format_ti
 import video_pipeline
 from video_evidence import SPAN, clean_instruction
 from video_render import VideoLimits, media_mode
+
+log = logging.getLogger("clipper")
 
 _SHARE_TITLE = re.compile(r"【(?P<title>[^【】\n]*?)[-－–—]\s*(?:哔哩哔哩|bilibili)\s*】", re.I)
 
@@ -93,6 +96,8 @@ async def prepare_video(request: VideoRequest, client: httpx.AsyncClient, catego
         note = "视频信息或时间范围无效"
     except Exception as exc:
         note = f"视频暂时无法处理（{type(exc).__name__}）"
+        log.warning("prepare_video 异常降级：url=%s instruction=%s exc=%s",
+                    request.url, request.instruction, type(exc).__name__)
     title = request.supplied_title() or "视频定位待处理"
     asset = video_pipeline.VideoAsset(
         source_type="Telegram" if request.media else detect_source(request.url), canonical_id="",
