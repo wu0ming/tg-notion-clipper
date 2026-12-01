@@ -8,11 +8,61 @@ Changelog:
 """
 import asyncio
 import sys
+import json
+import sqlite3
 
 import httpx
 
 from config import env, missing_keys
 from app import process_update
+from clip_store import ClipStore, get_store
+
+
+async def run_local_worker(store: ClipStore, queue: str, wakeup: asyncio.Event, processor=process_update) -> None:
+    """Concurrent processing allows updates belonging to one album to meet."""
+
+    async def dispatch(job: dict) -> None:
+        try:
+            completed = await asyncio.wait_for(processor(json.loads(job["payload_json"])), timeout=270)
+            if not completed:
+                raise RuntimeError("Archive incomplete")
+            store.complete_job(job["job_id"], attempt=job["attempts"])
+        except Exception as exc:
+            status = store.fail_job(job["job_id"], type(exc).__name__, attempt=job["attempts"])
+            print(f"Telegram job {job['job_id']} ({status}, attempt {job['attempts']})")
+        finally:
+            wakeup.set()
+
+    pending = set()
+    try:
+        while True:
+            wakeup.clear()
+            for task in tuple(pending):
+                if task.done():
+                    pending.remove(task)
+                    task.result()
+            while len(pending) < 10:
+                job = store.claim_next_job(queue_name=queue)
+                if job is None:
+                    break
+                pending.add(asyncio.create_task(dispatch(job)))
+            try:
+                await asyncio.wait_for(wakeup.wait(), timeout=3)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+def persist_updates(store: ClipStore, queue: str, updates: list[dict]) -> int | None:
+    for update in updates:
+        message = update.get("callback_query") or update.get("message") or update.get("edited_message") or {}
+        uid = (message.get("from") or {}).get("id") or 0
+        store.enqueue_job(tenant_id=uid, idempotency_key=str(update["update_id"]), source_type="telegram",
+                          canonical_url="", payload=update, max_attempts=8, queue_name=queue)
+    return updates[-1]["update_id"] + 1 if updates else None
 
 
 async def main(force: bool) -> None:
@@ -20,7 +70,6 @@ async def main(force: bool) -> None:
     if missing:
         sys.exit(f"缺少配置：{', '.join(missing)}（请先填写 .env）")
     api = f"https://api.telegram.org/bot{env('TELEGRAM_BOT_TOKEN')}"
-    pending: set[asyncio.Task] = set()
     async with httpx.AsyncClient(timeout=70.0) as client:
         me = (await client.get(f"{api}/getMe")).json()
         if not me.get("ok"):
@@ -32,28 +81,33 @@ async def main(force: bool) -> None:
             await client.post(f"{api}/deleteWebhook")
             print("已临时删除 Webhook，调试结束后请运行 python set_webhook.py <CloudRun地址> 恢复。")
         print(f"本地轮询已启动：@{me['result']['username']}，在 Telegram 给它发消息即可（Ctrl+C 退出）")
-        offset = None
-        try:
+        store = get_store()
+        queue = f"telegram:{me['result']['id']}"
+        wakeup = asyncio.Event()
+
+        async def poll() -> None:
+            offset = None
             while True:
                 try:
                     params = {"timeout": 50, "allowed_updates": '["message","edited_message","callback_query"]'}
-                    if offset:
+                    if offset is not None:
                         params["offset"] = offset
-                    data = (await client.get(f"{api}/getUpdates", params=params)).json()
-                    updates = data.get("result", [])
-                    for update in updates:
-                        task = asyncio.create_task(process_update(update))
-                        pending.add(task)
-                        task.add_done_callback(pending.discard)
-                        offset = update["update_id"] + 1
+                    response = await client.get(f"{api}/getUpdates", params=params)
+                    response.raise_for_status()
+                    data = response.json()
+                    if not data.get("ok"):
+                        raise ValueError("Telegram did not return updates")
+                    updates = data["result"]
                     if updates:
-                        print(f"已派发 {len(updates)} 条 Telegram 更新")
-                except (httpx.HTTPError, ValueError) as exc:
-                    print(f"网络异常，5 秒后重试：{exc}")
+                        offset = persist_updates(store, queue, updates)
+                        wakeup.set()
+                except (httpx.HTTPError, ValueError, sqlite3.Error) as exc:
+                    print(f"轮询暂时失败（{type(exc).__name__}），5 秒后重试")
                     await asyncio.sleep(5)
-        finally:
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(poll())
+            group.create_task(run_local_worker(store, queue, wakeup))
 
 
 if __name__ == "__main__":

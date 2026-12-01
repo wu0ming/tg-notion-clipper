@@ -14,7 +14,7 @@ import re
 import time
 import unicodedata
 from functools import lru_cache
-from urllib.parse import parse_qsl, urlparse, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import yaml
 from pydantic import BaseModel, Field, ValidationError, create_model
@@ -22,7 +22,8 @@ from google import genai
 from google.genai import errors as api_errors, types
 
 from config import env
-from category_config import get_categories, global_suggested_tags, load_domain_rules
+from category_config import get_categories, global_suggested_tags
+from classification_rules import LOCAL_TAG, choose_category, domain_rule, local_archive_requested, pending_category
 from utils import ENTITY_TEMPLATE_FIELDS, ENTITY_TYPES
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -82,30 +83,14 @@ class RoutePlan:
     reason: str
 
 
-def _domain_match(host: str, domains: list[str]) -> bool:
-    host = host.lower().removeprefix("www.")
-    for dom in domains:
-        d = dom.lower().removeprefix("www.")
-        if host == d or host.endswith("." + d):
-            return True
-    return False
-
-
 def route_l0(url: str = "", source_type: str = "", input_type: str = "Link",
              content: str = "", user_note: str = "", user_hashtags: list[str] | None = None,
              *, media_bytes_len: int = 0) -> RoutePlan:
     """L0 确定性规则路由器（0 Token）：按域名、媒体类型、长度与显式用户意图分流。"""
-    host = (urlparse(url).hostname or "").lower() if url else ""
-    matched_cat = ""
-    matched_entity = "通用"
-    matched_tags: list[str] = []
-
-    for rule in load_domain_rules():
-        if host and _domain_match(host, rule.get("domains") or []):
-            matched_cat = rule.get("category") or matched_cat
-            matched_entity = rule.get("entity_type") or matched_entity
-            matched_tags.extend(rule.get("tags") or [])
-            break
+    rule = domain_rule(url)
+    matched_cat = rule.get("category", "")
+    matched_entity = rule.get("entity_type", "通用")
+    matched_tags = rule.get("tags", [])
 
     if matched_entity == "通用":
         if input_type == "Video" or source_type in {"YouTube", "Bilibili"}:
@@ -446,16 +431,15 @@ async def _describe_single_image(client, model: str, idx: int, data: bytes, mime
 
 
 async def _describe_album_images(client, raw_parts: list[tuple[bytes, str]], *,
-                                 tenant_id: int = 0, free_tier: bool = False) -> str:
+                                 tenant_id: int = 0, free_tier: bool = False) -> dict[int, str]:
     image_items = [(idx, b, m) for idx, (b, m) in enumerate(raw_parts, 1) if m.startswith("image/")]
     if len(image_items) <= 1:
-        return ""
+        return {}
     model = env("GEMINI_MODEL") or DEFAULT_MODEL
     tasks = [_describe_single_image(client, model, idx, b, m, tenant_id=tenant_id, free_tier=free_tier)
              for idx, b, m in image_items]
     results = await asyncio.gather(*tasks, return_exceptions=True)
-    sections = [res for res in results if isinstance(res, str) and res.strip()]
-    return "\n\n".join(sections)
+    return {item[0]: res for item, res in zip(image_items, results) if isinstance(res, str) and res.strip()}
 
 
 async def _analyze_with_model(client, model: str, prompt: str, media_parts: list[types.Part],
@@ -524,13 +508,32 @@ def _merge_tags(generated: list[str], explicit: list[str], suggested: list[str])
     return tags[:max(5, len(explicit))]
 
 
+def _local_archive(categories: list[dict], chosen: dict | None, title: str, content: str,
+                   input_type: str, explicit: list[str], entity_type: str):
+    rule = chosen or pending_category(categories)
+    # Preserve source wording; a deterministic excerpt must not look like a model's analysis.
+    text = content.strip()
+    if text:
+        summary = "原文摘录：" + text[:300] + ("…" if len(text) > 300 else "")
+    else:
+        summary = "已按本地规则整理。此条素材没有可摘录的正文。"
+    if not chosen:
+        summary += "\n未匹配唯一分类，待确认。"
+    tags = _merge_tags([], [tag for tag in explicit if tag != LOCAL_TAG], [])
+    result = AnalysisResult(
+        title=(title.strip() or next(iter(text.splitlines()), "") or f"{input_type} 剪藏")[:80],
+        category=rule["name"], tags=tags, summary=summary, key_points=[], entity_type=entity_type,
+    )
+    return result, rule, "local-rules"
+
+
 async def analyze_content(source_type: str, title: str, content: str, user_note: str = "",
                           status: str = "PASS", *, media_bytes: bytes | None = None,
                           media_mime: str | None = None,
                           media_parts: list[tuple[bytes, str]] | None = None,
                           input_type: str = "Link", user_hashtags: list[str] | None = None,
                           url: str = "", is_public_only: bool = False,
-                          force_complex: bool = False, tenant_id: int = 0,
+                          force_complex: bool = False, local_only: bool = False, tenant_id: int = 0,
                           request_key: str = "", config_db: str | None = None,
                           notion_token: str = "") -> tuple[AnalysisResult, dict, str]:
     """返回 (分析结果, 命中的分类, 实际使用的模型名)"""
@@ -538,42 +541,60 @@ async def analyze_content(source_type: str, title: str, content: str, user_note:
     if config_db is not None or notion_token:
         cat_kwargs = {"config_db": config_db, "notion_token": notion_token}
     categories, _source = await get_categories(**cat_kwargs)
-    names = tuple(c["name"] for c in categories)
-
     raw_parts: list[tuple[bytes, str]] = list(media_parts or [])
     if media_bytes is not None:
         if not media_bytes or not media_mime:
             raise ValueError("媒体内容为空或缺少 MIME 类型")
         raw_parts.insert(0, (media_bytes, media_mime))
     has_media = bool(raw_parts)
-    schema = response_model(names, has_media)
-    global_tags = global_suggested_tags()
     explicit = user_hashtags or []
 
     plan = route_l0(url=url, source_type=source_type, input_type=input_type, content=content,
                     user_note=user_note, user_hashtags=explicit,
                     media_bytes_len=sum(len(b) for b, _ in raw_parts))
-    complex_input = force_complex or plan.need_deep_summary
+    if local_only or local_archive_requested(explicit):
+        chosen = choose_category(categories, url=url, title=title, content=content, user_note=user_note,
+                                 user_hashtags=explicit)
+        return _local_archive(categories, chosen, title, content, input_type, explicit, plan.entity_type)
+
+    # A configured keyword or explicit category can narrow the model prompt to that
+    # category's extraction rules. A platform alone never constrains semantic classification.
+    chosen = choose_category(categories, title=title, content=content, user_note=user_note, user_hashtags=explicit)
+    if chosen:
+        categories = [chosen]
+    names = tuple(c["name"] for c in categories)
+    schema = response_model(names, has_media)
+    global_tags = global_suggested_tags()
+    complex_input = force_complex or plan.route_tier == "L2"
+    extended = force_complex or plan.need_deep_summary
     system, prompt = _prompt_parts(categories, source_type, title, content, user_note, status,
                                    input_type=input_type, suggested_tags=global_tags,
-                                   user_hashtags=explicit, extended=complex_input,
+                                   user_hashtags=explicit, extended=extended,
                                    entity_hint=plan.entity_type)
     parts = [types.Part.from_bytes(data=b, mime_type=m) for b, m in raw_parts]
-    allow_free = bool(is_public_only and not user_note and not has_media and input_type == "Link")
+    allow_free = bool(is_public_only and not user_note and not explicit and not has_media and input_type == "Link")
     free_tier = bool(allow_free and env("GEMINI_API_KEY_FREE"))
     deep_note = bool(DEEP_INTENT_RE.search(user_note or "")) or ("精读" in explicit) or force_complex
     errors = []
     async with _client(allow_free=allow_free) as client:
         per_image_notes = ""
         if sum(1 for _, m in raw_parts if m.startswith("image/")) > 1:
-            per_image_notes = await _describe_album_images(client, raw_parts, tenant_id=tenant_id, free_tier=free_tier)
+            notes = await _describe_album_images(client, raw_parts, tenant_id=tenant_id, free_tier=free_tier)
+            per_image_notes = "\n\n".join(notes.values())
             if per_image_notes:
                 combined_content = "\n\n".join(filter(None, (content, per_image_notes)))
                 system, prompt = _prompt_parts(categories, source_type, title, combined_content, user_note, status,
                                                input_type=input_type, suggested_tags=global_tags,
-                                               user_hashtags=explicit, extended=complex_input,
+                                               user_hashtags=explicit, extended=extended,
                                                entity_hint=plan.entity_type)
-        media_res = _media_resolution_for(input_type, raw_parts, deep_note=deep_note, second_pass=bool(per_image_notes))
+                # When every attachment is an independently read image and all
+                # observations fit, summarize the text without sending images again.
+                # Partial, mixed and deep albums retain their full ordered attachments.
+                if (not deep_note and len(notes) == len(raw_parts) and
+                        len(combined_content) <= (12000 if extended else 5500)):
+                    parts = []
+        media_res = _media_resolution_for(input_type, raw_parts if parts else [], deep_note=deep_note,
+                                          second_pass=bool(per_image_notes))
         for model in _models(complex_input=complex_input):
             try:
                 async with asyncio.timeout(GEMINI_TIMEOUT):
@@ -583,7 +604,7 @@ async def analyze_content(source_type: str, title: str, content: str, user_note:
                         request_key=request_key, free_tier=free_tier,
                         media_resolution=media_res,
                     )
-                if per_image_notes and "【图 2" not in (result.extracted_text or ""):
+                if per_image_notes and per_image_notes not in result.extracted_text:
                     result.extracted_text = "\n\n".join(filter(None, (per_image_notes, result.extracted_text)))
                 rule = match_category(categories, result.category if result.category in names else "")
                 result.category = rule["name"]

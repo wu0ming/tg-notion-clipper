@@ -29,3 +29,5 @@ data/
 *.db-wal
 *.db-shm
 *.log
+models/
+video-exports/

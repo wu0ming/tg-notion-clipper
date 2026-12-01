@@ -10,6 +10,19 @@ MAX_MEDIA_BYTES = 20 * 1024 * 1024
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
 
 
+class TelegramMediaLimit(ValueError):
+    """A user-readable size limit, checked both before and during streaming."""
+
+
+def _check_size(size: int | None, max_bytes: int) -> None:
+    if size is None:
+        return
+    if size > MAX_MEDIA_BYTES:
+        raise TelegramMediaLimit("附件超过 Telegram Bot API 的 20 MB 下载上限")
+    if size > max_bytes:
+        raise TelegramMediaLimit(f"附件超过本次视频下载预算（{max_bytes // (1024 * 1024)} MB）")
+
+
 @dataclass(frozen=True)
 class TelegramMedia:
     input_type: str
@@ -115,16 +128,15 @@ def extract_pdf_text_layer(pdf_bytes: bytes, min_chars: int = 200) -> str:
     return ""
 
 
-async def download_media(client: httpx.AsyncClient, token: str, media: TelegramMedia) -> bytes:
-    if media.size and media.size > MAX_MEDIA_BYTES:
-        raise ValueError("附件超过 Telegram Bot API 的 20 MB 下载上限")
+async def download_media(client: httpx.AsyncClient, token: str, media: TelegramMedia, *,
+                         max_bytes: int = MAX_MEDIA_BYTES) -> bytes:
+    _check_size(media.size, max_bytes)
 
     response = await client.get(f"https://api.telegram.org/bot{token}/getFile",
                                 params={"file_id": media.file_id}, timeout=10.0)
     response.raise_for_status()
     file = response.json().get("result") or {}
-    if file.get("file_size", 0) > MAX_MEDIA_BYTES:
-        raise ValueError("附件超过 Telegram Bot API 的 20 MB 下载上限")
+    _check_size(file.get("file_size"), max_bytes)
     file_path = file.get("file_path")
     if not file_path:
         raise ValueError("Telegram 未返回可下载的附件路径")
@@ -133,11 +145,9 @@ async def download_media(client: httpx.AsyncClient, token: str, media: TelegramM
     async with client.stream("GET", f"https://api.telegram.org/file/bot{token}/{quote(file_path, safe='/')}",
                              timeout=20.0) as download:
         download.raise_for_status()
-        if int(download.headers.get("content-length", 0)) > MAX_MEDIA_BYTES:
-            raise ValueError("附件超过 Telegram Bot API 的 20 MB 下载上限")
+        _check_size(int(download.headers.get("content-length", 0)), max_bytes)
         async for chunk in download.aiter_bytes():
-            if len(data) + len(chunk) > MAX_MEDIA_BYTES:
-                raise ValueError("附件超过 Telegram Bot API 的 20 MB 下载上限")
+            _check_size(len(data) + len(chunk), max_bytes)
             data.extend(chunk)
     if not data:
         raise ValueError("Telegram 返回了一个空附件")

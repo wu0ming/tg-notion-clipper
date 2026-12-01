@@ -167,7 +167,10 @@ class TestCustomTemplate(unittest.IsolatedAsyncioTestCase):
 
     def test_dockerfile_copies_template_config(self):
         dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("template_config.py", dockerfile)
+        import fnmatch
+        inputs = [item for line in dockerfile.splitlines() if line.startswith("COPY ")
+                  for item in line.split()[1:-1]]
+        self.assertTrue(any(fnmatch.fnmatch("template_config.py", pattern) for pattern in inputs))
 
 
 if __name__ == "__main__":

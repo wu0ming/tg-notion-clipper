@@ -39,13 +39,13 @@
 
 [![tg-notion-clipper V2.3 剪藏流程与上线状态](docs/preview.png)](https://wu0ming.github.io/tg-notion-clipper/)
 
-[打开交互图](https://wu0ming.github.io/tg-notion-clipper/) · [备用预览](https://htmlpreview.github.io/?https://github.com/wu0ming/tg-notion-clipper/blob/main/docs/index.html)
+[体验产品与片段归档](https://wu0ming.github.io/tg-notion-clipper/) · [历史架构图](docs/architecture-v23.html) · [备用预览](https://htmlpreview.github.io/?https://github.com/wu0ming/tg-notion-clipper/blob/main/docs/index.html)
 
 | 状态 | 能力 | 说明 |
 | :--- | :--- | :--- |
 | 已部署可用 | Cloud Run 容器化运行时 | 内置 `ffmpeg`、`yt-dlp`、`youtube-transcript-api` 与 `cryptography`（`1Gi` 内存，按请求计费，自动缩容到零） |
 | 已部署可用 | [#5 相册聚合与全图视觉识别](https://github.com/wu0ming/tg-notion-clipper/issues/5) | 支持静默窗口聚合、`#合并`/`#拆分`/`#独立` 分组、多图逐张视觉识别（含异步晚到补图独立识别）与 `ProjectKey` 跨来源合并 |
-| 已部署可用 | [#2/#4 视频文件与视频链接流水线](https://github.com/wu0ming/tg-notion-clipper/issues/4) | Telegram 视频直接分析/超大自动 `ffmpeg` 抽帧；YouTube/B站优先免费读字幕，附带 `动作/拆解/步骤/截图` 等指令按需抽关键帧 |
+| 候选版，待线上联测 | [#2/#4 视频文件与视频链接流水线](https://github.com/wu0ming/tg-notion-clipper/issues/4) | 按要求寻找动作和时间证据，支持时间码、章节、字幕、中文画面文字及可选本地转写；截图与短 MP4 按需生成 |
 | 已部署可用 | [#6 L0 路由 / Flex / 公私分流](https://github.com/wu0ming/tg-notion-clipper/issues/6) | 本地零开销路由模型层级；`GEMINI_SERVICE_TIER=flex` 支持 5 折推理及超时自动回退 `standard`；支持公私 Key 分流 |
 | 已部署可用 | [#11 六类实体模板与 PDF 文本层](https://github.com/wu0ming/tg-notion-clipper/issues/11) | 支持开源项目、研究论文、软件工具、行业研报、视频教程与通用六类结构化实体字段；PDF 优先提取本地文本层 |
 | 已部署可用 | [#12 交互纠偏、检索与无状态回退](https://github.com/wu0ming/tg-notion-clipper/issues/12) | 消息内联按钮、`#标签` 显式保留、`/find` / `/recent` / `/retag` / `/stats`，SQLite 热索引冷启动后自动回退 Notion 云端查询 |
@@ -63,7 +63,7 @@
   - **通用网页抓取链**：优先免费月度额度渠道 **`Tavily Extract → Firecrawl → ZenRows → Jina Reader（支持 JINA_TOKEN_BUDGET 预算）→ 直连 HTML → Gemini URL Context 联网兜底`**。
 - **媒体与相册识别**（[`album_aggregator.py`](album_aggregator.py) & [`gemini_processor.py`](gemini_processor.py)）
   - 单图/多图/相册：对多图相册中的**每一张图片**都会执行独立的视觉识别与 OCR 提取，再做整体合并归类；即使因 Telegram Webhook 投递延迟导致第二张图晚到，也会自动补充视觉识别并更新 `InputType=Album`。
-  - 语音/音频转写，PDF 优先提取纯文本层降本，视频（含 `>18MB` 超大视频 `ffmpeg` 抽帧）自动分析并上传原文件/视频块到 Notion（Bot 下载上限 20MB）。
+  - 语音/音频转写，PDF 优先提取纯文本层降本，普通视频最多抽取三张画面供分类，定向视频归档用证据定位。超过处理预算时优先保留来源和要求。
 - **来源隔离与个人批注强调**（[`telegram_source.py`](telegram_source.py) & [`notion_writer.py`](notion_writer.py)）
   - 通过 Telegram `forward_origin` / `forward_*` 严格识别转发与本人直发：转发他人消息隔离显示在「Telegram 转发原文」与「Telegram 转发来源」，绝不混充个人批注。
   - **本人直发消息**：无论是否带 `批注：` 前缀，链接/媒体的附带说明都会自动识别为个人批注，以顶部黄色高亮 `📝 个人批注` Callout 强调展示，并在 Notion 渠道字段与 Telegram 回执中显式标注。回复自己已归档的原消息发送 `批注：...` 仍支持增量追加。
@@ -208,19 +208,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy.ps1
 2. 写入 `.env` 的 `GITHUB_TOKEN=github_pat_...`。
 3. 本地运行只读检测：`python tests/live_check.py --github-discussion https://github.com/vercel/next.js/discussions/48110`，确认通过后运行 `deploy.ps1`（会安全打包入 `CLIPPER_SECRETS`，不额外占用 Secret 槽位）。
 
-#### D. 视频分析参数与 Cloud Run 运行边界
+#### D. 视频归档、分类与 Cloud Run
 
-| 变量名 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `VIDEO_MAX_KEYFRAMES` | `8` | 指令型视频步骤拆解单次最大截帧数 |
-| `VIDEO_MAX_DURATION_SEC` | `1800` | 允许触发 `yt-dlp` 抽帧的链接视频最长时长（秒） |
-| `VIDEO_INLINE_MAX_SECONDS` | `45` | 超过该时长的 Telegram 直传视频自动由容器 `ffmpeg` 抽帧分析，大幅降低视频输入 Token |
-| `VIDEO_INLINE_MAX_BYTES` | `18874368` (18MB) | 超过该大小的 Telegram 视频自动由容器内 `ffmpeg` 抽帧分析，避免整片传输超限 |
+转发链接后回复原消息“把视频里的四个动作分别归档，每个留一个短片”。也可直接发送“链接 + 归档 03:32–03:51”。默认每条最多 4 个位置，每段短片 4 秒。画面没有文字、音频没有相应描述或平台限制读取时，页面会保留现有证据和待补状态。[配置、真片示例、离线增强](docs/VIDEO_ARCHIVE.md) · [开源复用与实片对比](docs/OPEN_SOURCE_CHOICES.md)
 
-- **多模态 Token 降本策略**：视频直传与相册二次综合默认启用 `MEDIA_RESOLUTION_LOW`（约降低 65%–76% 媒体输入 Token），单图/相册逐图 OCR 使用 `MEDIA_RESOLUTION_MEDIUM`（约降低 51%），普通短视频默认走 `gemini-3.5-flash-lite` + `flex` 推理；仅明确带 `精读` / `深挖` / `步骤` / `拆解` 等指令或大文件才升级复杂模型与更高分辨率。
-
-- **YouTube IP 限制提示**：Cloud Run 出口为 Google 机房 IP，无需下载的视频字幕抓取通常可正常获取，但若触发 YouTube 对 `yt-dlp` 的机房人机验证，管线会自动以 `PARTIAL` 状态保留可用字幕与时间戳章节。B站公开视频与 Telegram 本地上传视频不受该限制。
-- **网页提取提示**：Cloud Run 镜像无需配置 Node.js / `DEFUDDLE_ENABLED`，内置 6 级 Python 提取链已经完整覆盖。
+普通剪藏可用 `#仅归档` 或全局 `CLASSIFICATION_MODE=local` 保留规则分类与原文摘录。在 Notion「分类配置」给分类设置少量有区分度的「匹配关键词」，用 `/reload` 刷新。已有分类库可运行 `python setup_notion.py --upgrade` 补字段，或自行添加同名文本字段。YAML 可用 `python category_config.py --check` 校验。自动摘要模式会处理含糊匹配，纯本地模式会将它留待整理。
 
 #### E. 自定义 Notion「剪藏模板」页面
 
@@ -234,7 +226,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy.ps1
 #### F. 浏览器剪藏、统一 `/ingest` 与本地辅助工具
 
 - **浏览器脚本剪藏（Tampermonkey）**：安装 [`browser/tg-notion-clipper.user.js`](browser/tg-notion-clipper.user.js)，在 Telegram 私聊 Bot 发送 `/clipkey` 获取 180 天签名配对码并填入脚本；自部署需修改脚本 `endpoint` 与 `@connect` 为你的 Cloud Run 域名。
-- **统一 `/ingest` 与任务队列**：任何外部客户端（快捷指令、RSS 触发器）可携带 `Authorization: Bearer <配对码>` 或 `X-Ingest-Secret: <INGEST_SECRET>`（未设时回退 `WEBHOOK_SECRET`）调用 `POST /ingest`，支持 `async_queue=true` 入队及 `POST /jobs/run` 消费。
+- **统一 `/ingest` 与任务队列**：任何外部客户端（快捷指令、RSS 触发器）可携带 `Authorization: Bearer <配对码>` 或 `X-Ingest-Secret: <INGEST_SECRET>`（未设时回退 `WEBHOOK_SECRET`）调用 `POST /ingest`，Cloud Run 请使用同步归档，本地持久磁盘支持 `async_queue=true` 和 `POST /jobs/run`。Telegram 可选托管队列见[收件与恢复](docs/TELEGRAM_DELIVERY.md)。
 - **本地离线工具**（操作本地 SQLite `data/clipper.db` 或导出目录）：
   - `python mcp_server.py`：面向 Claude Desktop / Cursor / Antigravity 的隔离型 MCP stdio 检索与追加批注服务
   - `python markdown_mirror.py --user-id <TG_ID> --out ./mirror`：增量导出本地 Obsidian / Markdown 双链镜像
@@ -250,7 +242,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy.ps1
 | `链接/附件 + 文字说明`（本人直发） | 自动识别为本人直发，无论是否带 `批注：` 前缀，均以顶部黄色高亮 `📝 个人批注` Callout 强调录入并高优指导分类；转发消息仍严格隔离在 `Telegram 转发原文` / `Telegram 转发来源` |
 | 回复自己已归档原消息发 `批注：内容` | 增量追加到原 Notion 页面（依赖归档表 `TelegramKey` 列） |
 | 发送图片/相册 | 逐张执行视觉识别；相册支持 `#合并` / `#拆分` / `#独立` 智能分组 |
-| 发送视频或视频链接 | 视频文件直传多模态或超大抽帧；视频链接附 `步骤`/`拆解`/`截图` 等触发关键帧图文步骤 |
+| 发送视频或视频链接 | 附件或链接可附上希望保留的动作和画面；发短片、截图或时间码指令即可选择输出 |
 | 发送 PDF / 语音 / 纯文本 | PDF 优先提取文本层，语音自动转写，纯文本按 `Note` 归档 |
 | `#标签` | 优先保留指定标签 |
 | `/find 关键词` · `/recent [N]` | 检索本地 FTS5 索引；Cloud Run 冷启动后自动回退 Notion 云端检索 |

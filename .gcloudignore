@@ -14,3 +14,6 @@ deploy.bat
 docs/
 data/
 *.db*
+models/
+video-exports/
+users.json

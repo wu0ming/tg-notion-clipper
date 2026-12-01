@@ -5,7 +5,9 @@ Description: 分类配置加载。优先读 Notion「分类配置」表（你在
 Changelog:
 - v1.2 (2026-11): 新增
 """
+import argparse
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -20,12 +22,17 @@ CACHE_TTL = 300
 RULES_PATH = BASE_DIR / "rules.yaml"
 F_NAME, F_DESC, F_FOCUS, F_TAGS, F_ENABLED, F_ORDER = "分类名", "描述", "提取重点", "标签池", "启用", "排序"
 F_SUGGESTED_TAGS = "建议标签"
+F_KEYWORDS = "匹配关键词"
 log = logging.getLogger("clipper")
 
-_state: dict = {"cats": None, "loaded_at": 0.0, "source": "", "mtime": 0.0}
-_states: dict[str, dict] = {}
-_domain_rules_cache: dict = {"mtime": 0.0, "rules": []}
-_lock = asyncio.Lock()
+_state: dict[tuple[str, str], dict] = {}
+_states: dict[tuple[str, str], dict] = {}
+_domain_cache: dict[Path, tuple[float, list[dict]]] = {}
+
+
+def configuration_scope(target: str, token: str) -> tuple[str, str]:
+    credential = (token or env("NOTION_TOKEN")).encode()
+    return target, hashlib.sha256(credential).hexdigest()
 
 
 def _suggested_tags(value: str | list[str] | None) -> list[str]:
@@ -46,23 +53,65 @@ def _yaml_mtime(path: Path = RULES_PATH) -> float:
 
 def load_yaml_rules(path: Path = RULES_PATH) -> list[dict]:
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    return [{"name": c["name"], "description": c.get("description", ""),
-             "extraction_focus": c.get("extraction_focus", ""), "tagging_rule": c.get("tagging_rule", ""),
-             "suggested_tags": _suggested_tags(c.get("suggested_tags"))}
-            for c in data["categories"]]
+    if not isinstance(data, dict) or not isinstance(data.get("categories"), list) or not data["categories"]:
+        raise ValueError("categories 需要包含至少一个分类")
+    out, names = [], set()
+    for index, row in enumerate(data["categories"], 1):
+        name = row.get("name") if isinstance(row, dict) else None
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100 or "," in name:
+            raise ValueError(f"categories 第 {index} 项的 name 需要为 1–100 个字符且不含英文逗号")
+        name = name.strip()
+        if name.casefold() in names:
+            raise ValueError(f"categories 第 {index} 项名称重复：{name}")
+        names.add(name.casefold())
+        normalized = {"name": name}
+        for field in ("description", "extraction_focus", "tagging_rule"):
+            value = row.get(field, "")
+            if not isinstance(value, str):
+                raise ValueError(f"{name} 的 {field} 应为文本")
+            normalized[field] = value
+        for field in ("suggested_tags", "match_keywords"):
+            value = row.get(field, [])
+            if not isinstance(value, (str, list)) or (isinstance(value, list) and
+                    not all(isinstance(item, str) and item.strip() for item in value)):
+                raise ValueError(f"{name} 的 {field} 应为短语列表或以逗号分隔的文本")
+            normalized[field] = _suggested_tags(value)
+        out.append(normalized)
+    return out
+
+
+def _read_domain_rules(path: Path) -> list[dict]:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    rows = data.get("domain_rules", []) if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("domain_rules 应为规则列表")
+    for index, row in enumerate(rows, 1):
+        label = f"domain_rules 第 {index} 项"
+        domains = row.get("domains") if isinstance(row, dict) else None
+        if not isinstance(domains, list) or not domains or not all(
+            isinstance(d, str) and re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", d) for d in domains
+        ):
+            raise ValueError(f"{label} 的 domains 需要为域名列表")
+        if any(not isinstance(row.get(f, ""), str) for f in ("category", "entity_type")):
+            raise ValueError(f"{label} 的 category / entity_type 应为文本")
+        tags = row.get("tags", [])
+        if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+            raise ValueError(f"{label} 的 tags 应为文本列表")
+    return rows
 
 
 def load_domain_rules(path: Path = RULES_PATH) -> list[dict]:
-    """热加载 rules.yaml 中的确定性域名/路径 L0 路由规则。"""
+    """Only replace a working configuration after a valid reload."""
     mtime = _yaml_mtime(path)
-    if _domain_rules_cache["mtime"] == mtime and _domain_rules_cache["rules"] is not None:
-        return _domain_rules_cache["rules"]
+    previous = _domain_cache.get(path)
+    if previous and previous[0] == mtime:
+        return previous[1]
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        rules = data.get("domain_rules") or []
-    except Exception:
-        rules = []
-    _domain_rules_cache.update(mtime=mtime, rules=rules)
+        rules = _read_domain_rules(path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        log.warning("域名规则未加载：%s，运行 python category_config.py --check 查看详情", type(exc).__name__)
+        rules = previous[1] if previous else []
+    _domain_cache[path] = (mtime, rules)
     return rules
 
 
@@ -95,6 +144,7 @@ def parse_config_rows(pages: list[dict]) -> list[dict]:
         rows.append({"name": name, "description": _plain(props.get(F_DESC)),
                      "extraction_focus": _plain(props.get(F_FOCUS)), "tagging_rule": _plain(props.get(F_TAGS)),
                      "suggested_tags": parse_suggested_tags_property(props.get(F_SUGGESTED_TAGS)),
+                     "match_keywords": parse_suggested_tags_property(props.get(F_KEYWORDS)),
                      "_order": order if isinstance(order, (int, float)) else 9999})
     rows.sort(key=lambda r: r["_order"])
     seen, out = set(), []
@@ -128,16 +178,24 @@ async def _fetch_from_notion(config_db: str = "", notion_token: str = "") -> lis
 async def get_categories(force: bool = False, *, config_db: str | None = None,
                          notion_token: str = "") -> tuple[list[dict], str]:
     """返回 (启用的分类列表, 来源说明)。支持多用户按 config_db 隔离缓存与 rules.yaml 热加载。"""
-    async with _lock:
-        target_db = env("NOTION_DB_CONFIG") if config_db is None else config_db
-        state = _state if config_db is None else _states.setdefault(
-            f"{target_db}:{bool(notion_token)}", {"cats": None, "loaded_at": 0.0, "source": "", "mtime": 0.0}
-        )
+    target_db = env("NOTION_DB_CONFIG") if config_db is None else config_db
+    key = configuration_scope(target_db, notion_token)
+    registry = _state if config_db is None and not notion_token else _states
+    state = registry.setdefault(key, {"cats": None, "loaded_at": 0.0, "source": "", "mtime": 0.0})
+    # Independent tenants can refresh concurrently. Readers of the same configuration
+    # reuse the result of the first in-flight read after taking this lock.
+    async with state.setdefault("lock", asyncio.Lock()):
         yaml_mtime = _yaml_mtime()
         if not target_db:
             if not force and state["cats"] and state.get("mtime") == yaml_mtime:
                 return state["cats"], state["source"]
-            cats = load_yaml_rules()
+            try:
+                cats = load_yaml_rules()
+            except (OSError, ValueError, yaml.YAMLError):
+                if not state["cats"]:
+                    raise
+                state.update(source="rules.yaml（配置有误，使用上次有效版本）", mtime=yaml_mtime)
+                return state["cats"], state["source"]
             state.update(cats=cats, loaded_at=time.time(), source="rules.yaml", mtime=yaml_mtime)
             return cats, "rules.yaml"
         if not force and state["cats"] and time.time() - state["loaded_at"] < CACHE_TTL:
@@ -149,10 +207,30 @@ async def get_categories(force: bool = False, *, config_db: str | None = None,
                 return cats, state["source"]
             log.warning("分类配置表里没有启用的分类，沿用旧配置")
         except Exception as exc:
-            log.warning("读取分类配置表失败：%s", exc)
+            log.warning("读取分类配置表失败：%s", type(exc).__name__)
         if state["cats"] and state["source"].startswith("Notion"):
-            state["loaded_at"] = time.time()  # 5 分钟后再试，避免每条消息都重试
-            return state["cats"], "Notion 分类配置表（缓存，最近一次读取失败）"
-        cats = load_yaml_rules()
+            state.update(loaded_at=time.time(), source="Notion 分类配置表（缓存，最近一次读取失败）")
+            return state["cats"], state["source"]
+        try:
+            cats = load_yaml_rules()
+        except (OSError, ValueError, yaml.YAMLError):
+            if not state["cats"]:
+                raise
+            state.update(loaded_at=time.time(), source="rules.yaml（配置有误，使用上次有效版本）")
+            return state["cats"], state["source"]
         state.update(cats=cats, loaded_at=time.time(), source="rules.yaml（配置表暂不可用）", mtime=yaml_mtime)
         return cats, state["source"]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="离线校验分类与域名规则")
+    parser.add_argument("--check", required=True, nargs="?", const=RULES_PATH, type=Path, metavar="PATH")
+    path = parser.parse_args().check
+    if env("CLASSIFICATION_MODE").casefold() not in {"", "auto", "local"}:
+        parser.exit(2, "CLASSIFICATION_MODE 应为 auto 或 local\n")
+    try:
+        cats = load_yaml_rules(path)
+        domains = _read_domain_rules(path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        parser.exit(2, f"{path}: {exc}\n")
+    print(f"{path}: {len(cats)} 个分类，{len(domains)} 条域名规则，校验通过")

@@ -38,7 +38,7 @@ BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 WECHAT_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
              "(KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x1800323b) NetType/WIFI Language/zh_CN")
-SHORT_HOSTS = {"t.co", "redd.it", "b23.tv", "bit.ly", "tinyurl.com", "url.cn", "dwz.cn"}
+SHORT_HOSTS = {"t.co", "redd.it", "b23.tv", "bili2233.cn", "bit.ly", "tinyurl.com", "url.cn", "dwz.cn"}
 CN_TZ = timezone(timedelta(hours=8))
 
 WECHAT_VERIFY_HINTS = ("环境异常", "完成验证", "去验证", "当前环境", "轻点两下取消")

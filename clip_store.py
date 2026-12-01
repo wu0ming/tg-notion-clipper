@@ -212,7 +212,6 @@ class ClipStore:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_tenant_idem ON clip_jobs(tenant_id, idempotency_key);
                 CREATE INDEX IF NOT EXISTS idx_jobs_status_run ON clip_jobs(status, next_run_at);
 
                 CREATE TABLE IF NOT EXISTS video_cache (
@@ -221,6 +220,16 @@ class ClipStore:
                     updated_at REAL NOT NULL
                 );
             """)
+
+            # Older installations already have /ingest jobs. A separate queue keeps
+            # the local Telegram poller's payloads out of that worker.
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(clip_jobs)")}
+            if "queue_name" not in columns:
+                conn.execute("ALTER TABLE clip_jobs ADD COLUMN queue_name TEXT NOT NULL DEFAULT 'ingest'")
+            conn.execute("DROP INDEX IF EXISTS idx_jobs_tenant_idem")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_queue_idem "
+                         "ON clip_jobs(queue_name, tenant_id, idempotency_key)")
 
     # ---------- Clips & FTS5 ----------
     def upsert_clip(self, *, page_id: str, page_url: str, tenant_id: int = 0, canonical_url: str = "",
@@ -523,58 +532,67 @@ class ClipStore:
 
     # ---------- Persistent Job Queue (#13) ----------
     def enqueue_job(self, *, tenant_id: int, idempotency_key: str, source_type: str,
-                    canonical_url: str, payload: dict, max_attempts: int = 3) -> tuple[dict, bool]:
+                    canonical_url: str, payload: dict, max_attempts: int = 3,
+                    queue_name: str = "ingest") -> tuple[dict, bool]:
         now = time.time()
         with self._conn() as conn:
-            existing = conn.execute(
-                "SELECT * FROM clip_jobs WHERE tenant_id=? AND idempotency_key=?",
-                (tenant_id, idempotency_key),
-            ).fetchone()
-            if existing:
-                return dict(existing), False
-            job_id = uuid.uuid4().hex[:16]
-            conn.execute("""
+            # A polling offset is only advanced after this transaction is durable.
+            conn.execute("PRAGMA synchronous=FULL")
+            result = conn.execute("""
                 INSERT INTO clip_jobs (
                     job_id, tenant_id, idempotency_key, source_type, canonical_url, payload_json,
-                    status, attempts, max_attempts, next_run_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
-            """, (job_id, tenant_id, idempotency_key, source_type, canonical_url,
-                  json.dumps(payload, ensure_ascii=False), max_attempts, now, now, now))
-            row = conn.execute("SELECT * FROM clip_jobs WHERE job_id=?", (job_id,)).fetchone()
-            return dict(row), True
-
-    def claim_next_job(self, now: float | None = None) -> dict | None:
-        now = now or time.time()
-        with self._conn() as conn:
+                    status, attempts, max_attempts, next_run_at, created_at, updated_at, queue_name
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)
+                ON CONFLICT(queue_name, tenant_id, idempotency_key) DO NOTHING
+            """, (uuid.uuid4().hex, tenant_id, idempotency_key, source_type, canonical_url,
+                  json.dumps(payload, ensure_ascii=False), max_attempts, now, now, now, queue_name))
             row = conn.execute("""
-                SELECT * FROM clip_jobs
-                WHERE status IN ('pending', 'retry') AND next_run_at <= ?
-                ORDER BY next_run_at ASC, created_at ASC LIMIT 1
-            """, (now,)).fetchone()
+                SELECT * FROM clip_jobs WHERE queue_name=? AND tenant_id=? AND idempotency_key=?
+            """, (queue_name, tenant_id, idempotency_key)).fetchone()
+            return dict(row), result.rowcount == 1
+
+    def claim_next_job(self, now: float | None = None, *, queue_name: str = "ingest",
+                       lease_seconds: int = 330) -> dict | None:
+        """Atomic cross-process lease. The attempt counter fences off a stale worker."""
+        now = time.time() if now is None else now
+        expired = now - lease_seconds
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""
+                UPDATE clip_jobs SET status='dead', error='Worker lease expired', updated_at=?
+                WHERE queue_name=? AND status='running' AND updated_at<=? AND attempts>=max_attempts
+            """, (now, queue_name, expired))
+            row = conn.execute("""
+                SELECT job_id FROM clip_jobs WHERE queue_name=? AND attempts<max_attempts AND
+                ((status IN ('pending', 'retry') AND next_run_at<=?) OR (status='running' AND updated_at<=?))
+                ORDER BY next_run_at, created_at LIMIT 1
+            """, (queue_name, now, expired)).fetchone()
             if not row:
                 return None
-            cur = conn.execute("""
-                UPDATE clip_jobs SET status='running', attempts=attempts+1, updated_at=?
-                WHERE job_id=? AND status IN ('pending', 'retry')
-            """, (now, row["job_id"]))
-            if cur.rowcount == 0:
-                return None
-            updated = conn.execute("SELECT * FROM clip_jobs WHERE job_id=?", (row["job_id"],)).fetchone()
-            return dict(updated)
+            conn.execute("UPDATE clip_jobs SET status='running', attempts=attempts+1, updated_at=? WHERE job_id=?",
+                         (now, row["job_id"]))
+            return dict(conn.execute("SELECT * FROM clip_jobs WHERE job_id=?", (row["job_id"],)).fetchone())
 
-    def complete_job(self, job_id: str, *, page_url: str = "", fetch_tier: str = "") -> None:
+    def complete_job(self, job_id: str, *, page_url: str = "", fetch_tier: str = "",
+                     attempt: int | None = None) -> bool:
         with self._conn() as conn:
-            conn.execute(
-                "UPDATE clip_jobs SET status='done', page_url=?, fetch_tier=?, error='', updated_at=? WHERE job_id=?",
-                (page_url, fetch_tier, time.time(), job_id),
-            )
+            res = conn.execute("""
+                UPDATE clip_jobs SET status='done', page_url=?, fetch_tier=?, error='', updated_at=?,
+                    payload_json=CASE WHEN queue_name LIKE 'telegram:%' THEN '{}' ELSE payload_json END
+                WHERE job_id=? AND status='running' AND (? IS NULL OR attempts=?)
+            """, (page_url, fetch_tier, time.time(), job_id, attempt, attempt))
+            return res.rowcount == 1
 
-    def fail_job(self, job_id: str, error: str, *, retryable: bool = True) -> str:
+    def fail_job(self, job_id: str, error: str, *, retryable: bool = True,
+                 attempt: int | None = None) -> str:
         now = time.time()
         with self._conn() as conn:
-            row = conn.execute("SELECT attempts, max_attempts FROM clip_jobs WHERE job_id=?", (job_id,)).fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT attempts, max_attempts, status FROM clip_jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row:
                 return "missing"
+            if row["status"] != "running" or (attempt is not None and attempt != row["attempts"]):
+                return "stale"
             if retryable and row["attempts"] < row["max_attempts"]:
                 delay = min(60.0, float(2 ** row["attempts"]))
                 conn.execute(

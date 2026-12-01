@@ -1,0 +1,4 @@
+-r requirements.txt
+# CPU only. The quantized BGE model is supplied separately through --semantic-model.
+onnxruntime>=1.20,<2
+tokenizers>=0.21,<1

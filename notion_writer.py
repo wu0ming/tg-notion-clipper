@@ -504,6 +504,19 @@ async def _upload_attachment(client: httpx.AsyncClient, attachment: tuple[bytes,
     return _media_block(upload_id, attachment[1], caption=caption)
 
 
+def _uploaded_blocks(children: list[dict]) -> list[dict]:
+    """Include media placed under a toggle or heading by the user's template."""
+    uploads = []
+    for block in children:
+        kind = block.get("type", "")
+        body = block.get(kind) or {}
+        if kind in {"image", "video", "file"} and body.get("type") == "file_upload":
+            uploads.append(block)
+        elif body.get("children"):
+            uploads.extend(_uploaded_blocks(body["children"]))
+    return uploads
+
+
 async def save_to_notion(result, source_type: str, url: str, status: str, raw_content: str,
                          user_note: str = "", fetch_note: str = "", *, inbox: bool = False,
                          input_type: str = "", fetch_tier: str = "", original_url: str = "",
@@ -517,6 +530,7 @@ async def save_to_notion(result, source_type: str, url: str, status: str, raw_co
                          project_key: str = "", album_key: str = "",
                          entity_type: str = "", entity_details: dict | list | None = None,
                          extra_blocks: list[dict] | None = None,
+                         media_warnings: list[str] | None = None,
                          scope: dict | None = None) -> tuple[str, bool]:
     """写入归档总表或收件箱，返回 (Notion 页面链接, 是否重复)。"""
     db_id = _destination(inbox, scope)
@@ -542,7 +556,7 @@ async def save_to_notion(result, source_type: str, url: str, status: str, raw_co
         if existing := await find_page():
             return existing["url"], True
         other_db = _destination(not inbox, scope)
-        if other_db and _clean_id(other_db) != _clean_id(db_id) and (lookup_url or telegram_key):
+        if other_db and _clean_id(other_db) != _clean_id(db_id) and (lookup_url or telegram_key or clip_key):
             try:
                 other_ds = await resolve_data_source_id(client, other_db, token=token)
                 other_schema = await _data_source_schema(client, other_ds, token=token)
@@ -658,7 +672,9 @@ async def save_to_notion(result, source_type: str, url: str, status: str, raw_co
                         children.append({"object": "block", "type": "bookmark", "bookmark": {"url": forward_url}})
             if attachment_blocks and "attachments" not in used_vars:
                 children.extend(attachment_blocks)
-        else:
+        if not template_blocks or (media_warnings is not None and len(children) > MAX_CHILDREN_PER_BATCH):
+            if template_blocks:
+                fetch_note = "；".join(filter(None, (fetch_note, "模板超出单次写入容量，本条采用紧凑视频版式以一并保存所有定位证据。")))
             children = build_children(result.key_points[:12], raw_content[:36000],
                                       "" if accompanying_text else user_note, url, status, fetch_note)
             if accompanying_blocks := _visible_note_blocks("随附说明（来源未确认）", accompanying_text, "💬"):
@@ -697,12 +713,6 @@ async def save_to_notion(result, source_type: str, url: str, status: str, raw_co
                     f"{key}: {m_item[key]}" for key in _MEDIA_FIELDS if m_item.get(key) is not None))
             children.extend(attachment_blocks)
 
-        uploaded_indices: list[int] = [
-            i for i, blk in enumerate(children)
-            if blk.get("type") in {"image", "video", "file"}
-            and (blk.get(blk["type"], {}).get("type") == "file_upload")
-        ]
-
         initial_children = children[:MAX_CHILDREN_PER_BATCH]
         trailing_children = children[MAX_CHILDREN_PER_BATCH:]
         body = {"parent": {"type": "data_source_id", "data_source_id": ds_id},
@@ -715,10 +725,18 @@ async def save_to_notion(result, source_type: str, url: str, status: str, raw_co
                 raise
             detail = str(exc).lower()
             recoverable = False
-            if uploaded_indices and not any(field in detail for field in ("property", "properties", "option")):
-                for pos in uploaded_indices:
-                    if pos < len(initial_children):
-                        initial_children[pos] = fallback_attachment
+            uploads = _uploaded_blocks(initial_children)
+            if uploads and not any(field in detail for field in ("property", "properties", "option")):
+                warning = "Notion 未接纳媒体嵌入，已保留定位时间和文字记录。"
+                replacement = ({"object": "block", "type": "paragraph", "paragraph": {
+                    "rich_text": rich_text(warning)}} if media_warnings is not None else fallback_attachment)
+                for block in uploads:
+                    block.clear()
+                    block.update(replacement)
+                if media_warnings is not None:
+                    media_warnings.append(warning)
+                    if status == "PASS" and "Status" in properties:
+                        properties.update(_fit_properties({"Status": {"select": {"name": "PARTIAL"}}}, schema))
                 recoverable = True
             if not any(field in detail for field in ("file_upload", "children")):
                 for key in ("InputType", "FetchTier", "EntityType", "ProjectKey", "AlbumKey"):
@@ -866,7 +884,22 @@ async def get_page_summary(page_id_or_url: str, *, scope: dict | None = None) ->
         return None
     token = _scope_token(scope)
     try:
-        page = await _request(_get_client(), "GET", f"/pages/{pid}", token=token)
+        client = _get_client()
+        page = await _request(client, "GET", f"/pages/{pid}", token=token)
+        if scope is not None:
+            # Several users can share an integration token while keeping independent databases.
+            parent = page.get("parent") or {}
+            parents = {str(parent[key]).replace("-", "") for key in ("database_id", "data_source_id") if parent.get(key)}
+            databases = {_clean_id(db) for db in (scope.get("archive_db"), scope.get("inbox_db")) if db}
+            if not parents or not databases:
+                return None
+            if not parents.intersection(db.replace("-", "") for db in databases):
+                for db in databases:
+                    source_id = await resolve_data_source_id(client, db, token=token)
+                    if source_id.replace("-", "") in parents:
+                        break
+                else:
+                    return None
     except NotionError:
         return None
     return _extract_page_summary(page)
