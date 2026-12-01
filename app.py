@@ -18,8 +18,6 @@ import json
 import logging
 import os
 import re
-import sys
-import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from weakref import WeakValueDictionary
@@ -37,9 +35,11 @@ from album_aggregator import (
 )
 from browser_clipper import BrowserClip, MAX_CLIP_BYTES, archive_browser_clip, authorized_clip, clip_token_user, issue_clip_token
 from category_config import get_categories
+from classification_rules import choose_category, local_archive_requested, pending_category
 from clip_store import get_store, store_available
-from config import UserContext, allowed_user_ids, env, get_user_configs, resolve_user_context
-from gemini_processor import AnalysisResult, analyze_content, match_category, plan_album_units_llm, recover_web
+from durable_delivery import accept_update, mount_worker, validate_delivery
+from config import UserContext, env, resolve_user_context
+from gemini_processor import AnalysisResult, analyze_content, plan_album_units_llm, recover_web
 from notion_writer import (
     _clean_id,
     append_telegram_note,
@@ -52,8 +52,6 @@ from notion_writer import (
     query_notion_clips,
     save_to_notion,
     update_page_tags,
-    upload_file,
-    _get_client as _notion_client,
 )
 from router import smart_fetch
 from telegram_media import TelegramMedia, download_media, extract_media, extract_pdf_text_layer
@@ -61,15 +59,16 @@ from telegram_source import explicit_note, forward_source
 from template_config import get_template
 from utils import (
     URL_RE,
-    build_video_step_blocks,
     clean_tags,
     extract_project_key,
     extract_url,
+    format_timestamp,
     normalize_url,
     truncate,
     url_fingerprint,
 )
-from video_pipeline import analyze_instruction_video, classify_video_intent, extract_frames_from_bytes
+from video_archive_writer import VideoRequest, evidence_blocks, prepare_video, requested_video, strip_share_title
+from video_pipeline import extract_frames_from_bytes
 
 
 class _CloudRunFormatter(logging.Formatter):
@@ -120,6 +119,7 @@ async def _close_tg_client() -> None:
 
 @asynccontextmanager
 async def lifespan(app_instance):
+    validate_delivery()
     yield
     await _close_tg_client()
     await close_client()
@@ -138,6 +138,7 @@ _active_user_ctx: contextvars.ContextVar[UserContext | None] = contextvars.Conte
 HELP_TEXT = (
     "把链接、文字、图片、相册、语音、视频或 PDF 发给我，我会分类打标并归档到 Notion。\n"
     "· 链接或附件可附上「批注：内容」和 #标签；多图相册支持 #合并 / #拆分 指令。\n"
+    "· 视频链接或视频附件可附要求，例如「只归档靠墙静蹲的片段，保留截图」。先转发、再回复那条视频也可以。\n"
     "· 回复自己已归档的原消息并以「批注：」开头，可补充个人批注。\n"
     "· 👀 处理中 · 👌 已归档 · 👍 已收录 · 🤔 降级留存 · 👎 写入失败\n"
     "· /find 关键词 · /recent [数量] · /stats 统计用量\n"
@@ -219,12 +220,14 @@ def _slots() -> asyncio.Semaphore:
     return _archive_slots
 
 
-async def _claim_update(update_id: int) -> bool:
+async def _claim_update(update_id: int) -> str:
     async with _lock:
-        if update_id in _seen_updates or update_id in _inflight_updates:
-            return False
+        if update_id in _seen_updates:
+            return "done"
+        if update_id in _inflight_updates:
+            return "busy"
         _inflight_updates.add(update_id)
-        return True
+        return "claimed"
 
 
 async def _finish_update(update_id: int, completed: bool) -> None:
@@ -326,11 +329,72 @@ async def _find_cross_source_page(url: str, project_key: str, scope: dict | None
         return None
 
 
+async def _archive_requested_video(request: VideoRequest, message: dict, ctx: UserContext | None) -> tuple[str, str]:
+    scope = _ctx_scope(ctx)
+    chat_id = (message.get("chat") or {}).get("id")
+    message_id = message.get("message_id")
+    tg_key = f"{chat_id}:{message_id}" if chat_id is not None and message_id else ""
+    if tg_key and (page := await find_existing_page(telegram_key=tg_key, scope=scope)):
+        return _duplicate_receipt(page["url"])
+
+    categories, _ = await get_categories(**({"config_db": ctx.config_db, "notion_token": ctx.notion_token} if ctx else {}))
+    output = await prepare_video(request, _get_tg_client(), categories)
+    asset, result, status = output["asset"], output["result"], output["status"]
+    blocks, warnings = await evidence_blocks(request, output, ctx.notion_token if ctx else "")
+    if warnings and status == "PASS":
+        status = "PARTIAL"
+    note = "；".join(filter(None, [output.get("note", ""), *warnings]))
+    source = asset.source_type
+    url = asset.url if request.url else ""
+    if request.url and not url:
+        url = request.url
+    media_info = request.media.metadata(request.source_message) if request.media else None
+    if media_info:
+        media_info["archive_note"] = "完整视频保留在 Telegram 原消息，可按上面的时间段回看。"
+    forwarded = forward_source(request.source_message)
+    if not asset.title and (supplied_title := request.supplied_title()):
+        asset.title = supplied_title
+        result.title = truncate(supplied_title, 100)
+    # A targeted note contains only the matching evidence. The source link remains available for the full video.
+    content = "\n".join(filter(None, (
+        asset.title and f"视频标题：{asset.title}",
+        asset.author and f"作者：{asset.author}",
+        asset.duration_sec and f"时长：{format_timestamp(asset.duration_sec)}",
+    )))
+    clip_key = "" if tg_key else hashlib.sha256(f"video:{url}:{request.instruction}".encode()).hexdigest()
+    tier = "Video-Evidence"
+    write_warnings = []
+    page_url, duplicate = await save_to_notion(
+        result, source, url, status, content, "", note, inbox=not output["steps"] or status == "FALLBACK",
+        input_type="Video" if request.media else "Link", fetch_tier=tier, original_url=request.url,
+        telegram_message={"chat_id": chat_id, "message_id": message_id},
+        forwarded_text=request.source_text if forwarded else "", forward_metadata=forwarded,
+        media_metadata=media_info, extra_blocks=blocks, deduplicate_by_url=False, clip_key=clip_key,
+        media_warnings=write_warnings, scope=scope,
+    )
+    if duplicate:
+        return _duplicate_receipt(page_url)
+    if write_warnings:
+        if status == "PASS":
+            status = "PARTIAL"
+        note = "；".join(filter(None, [note, *write_warnings]))
+    _record_clip_index(ctx, page_url=page_url, canonical_url=url, project_key="", telegram_key=tg_key,
+                       album_key="", result=result, source=source, status=status, fetch_tier=tier,
+                       content="\n".join((request.instruction, content, result.extracted_text or "")), user_note="")
+    lines = [f"已归档至【{result.category}】 · {status}", result.title, result.summary]
+    if note:
+        lines.append(note)
+    lines.append(f"Notion：{page_url}")
+    return "\n".join(lines), "👌" if status == "PASS" else "🤔"
+
+
 async def _archive_message(text: str, entities: list | None, message: dict,
                            media: TelegramMedia | None = None, *,
                            user_ctx: UserContext | None = None,
                            force_refetch: bool = False) -> tuple[str, str]:
     user_ctx = user_ctx if user_ctx is not None else _active_user_ctx.get()
+    if instruction := requested_video(text, entities, message, media):
+        return await _archive_requested_video(instruction, message, user_ctx)
     forward = forward_source(message)
     raw_url, accompanying = extract_url(text, entities)
     if not raw_url or media:
@@ -342,8 +406,7 @@ async def _archive_message(text: str, entities: list | None, message: dict,
     except ValueError:
         url = ""
     has_new_material = bool(message.get("message_id") and (forward or accompanying))
-    is_video_instruction = classify_video_intent(accompanying) == "visual_steps" if url else False
-    dedup = not has_new_material and not force_refetch and not is_video_instruction
+    dedup = not has_new_material and not force_refetch
     if not url or not dedup:
         return await _archive_clip(text, message, media, forward, raw_url, accompanying,
                                    url=url, deduplicate_by_url=dedup,
@@ -367,7 +430,7 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
 
     user_note = accompanying_text = ""
     if not forward and (media or raw_url):
-        raw_user_text = text.strip() if media else accompanying
+        raw_user_text = text.strip() if media else strip_share_title(accompanying)
         if (note_text := explicit_note(raw_user_text)) is not None:
             user_note = strip_control_hashtags(note_text)
         else:
@@ -381,7 +444,6 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
     media_bytes = None
     attachment = None
     attachments_list: list[tuple[bytes, str, str]] = []
-    extra_blocks: list[dict] = []
     analyze = True
     fetched_model_content = None
     reference_links = ()
@@ -389,6 +451,7 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
     explicit_split = bool(re.search(r"#独立\b|单独保存", tag_text))
 
     over_budget, budget_msg = _budget_status(user_ctx)
+    use_local = over_budget or local_archive_requested(user_tags)
 
     if media:
         source, title, input_type, tier = "Telegram", media.file_name, media.input_type, "Direct-Multimodal"
@@ -410,66 +473,39 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
             if duplicate := await _find_duplicate(url, **find_kwargs):
                 return _duplicate_receipt(duplicate)
 
-        # #4 按需视频图文步骤流（仅在明确请求拆解/步骤/截图时启动，普通视频链接走低成本字幕摘要）
-        video_step_result = None
-        if url and classify_video_intent(user_note or accompanying_text) == "visual_steps" and any(
-            h in url for h in ("youtube.com", "youtu.be", "bilibili.com", "b23.tv")
-        ):
-            categories, _ = await get_categories(**cat_kwargs)
-            async with httpx.AsyncClient(follow_redirects=True) as vclient:
-                video_step_result = await analyze_instruction_video(vclient, url, user_note or accompanying_text, categories)
-
-        if video_step_result:
-            asset = video_step_result["asset"]
-            result = video_step_result["result"]
-            status = video_step_result["status"]
-            note = video_step_result["note"]
-            source = asset.source_type
-            title = asset.title or url
-            content = asset.render_archive_text()
-            channel, tier = f"{source} 图文拆解", "Video-Pipeline"
-            analyze = False
-            upload_ids: dict[int, str] = {}
-            for idx, (sec, f_bytes, f_mime) in enumerate(video_step_result["frames"]):
-                try:
-                    token_arg = scope.get("notion_token", "") if scope else ""
-                    uid = await upload_file(_notion_client(), (f_bytes, f_mime, f"frame-{sec}s.jpg"), token=token_arg)
-                    upload_ids[idx] = uid
-                except Exception as exc:
-                    note = "；".join(filter(None, (note, f"关键帧 {sec}s 上传失败（{type(exc).__name__}）")))
-            extra_blocks = build_video_step_blocks(video_step_result["steps"], upload_ids)
+        try:
+            fetched = await smart_fetch(raw_url)
+        except Exception as exc:
+            source, content, status, note = "Web", "", "FALLBACK", f"链接抓取失败（{type(exc).__name__}）"
         else:
+            source, title, content, status, note = (fetched.source_type, fetched.title, fetched.content,
+                                                   fetched.status, fetched.note)
+            channel, tier = fetched.channel, fetched.fetch_tier
+            fetched_model_content = getattr(fetched, "model_content", None)
+            reference_links = getattr(fetched, "reference_links", ())
+            if fetched.clean_url != url:
+                url = fetched.clean_url
+                if deduplicate_by_url:
+                    find_kwargs = {"scope": scope} if scope is not None else {}
+                    if duplicate := await _find_duplicate(url, **find_kwargs):
+                        return _duplicate_receipt(duplicate)
+            project_key = extract_project_key(url, f"{text}\n{content}", source) or project_key
+        if status == "NEEDS_GEMINI_WEB" and use_local:
+            status, note = "FALLBACK", "已按本地归档或额度设置保留来源，网页正文暂缺"
+        if status == "NEEDS_GEMINI_WEB":
             try:
-                fetched = await smart_fetch(raw_url)
+                web_title, web_content, status, web_note = await recover_web(url, user_note or accompanying_text)
             except Exception as exc:
-                source, content, status, note = "Web", "", "FALLBACK", f"链接抓取失败（{type(exc).__name__}）"
+                web_title, web_content, status, web_note = "", "", "FALLBACK", f"Gemini 联网失败（{type(exc).__name__}）"
+            note = "；".join(filter(None, (note, web_note)))
+            if status in {"PASS", "PARTIAL"} and web_content:
+                title, content, channel, tier = web_title or title, web_content, "Gemini 联网", "Tier3-GeminiWeb"
             else:
-                source, title, content, status, note = (fetched.source_type, fetched.title, fetched.content,
-                                                       fetched.status, fetched.note)
-                channel, tier = fetched.channel, fetched.fetch_tier
-                fetched_model_content = getattr(fetched, "model_content", None)
-                reference_links = getattr(fetched, "reference_links", ())
-                if fetched.clean_url != url:
-                    url = fetched.clean_url
-                    if deduplicate_by_url:
-                        find_kwargs = {"scope": scope} if scope is not None else {}
-                        if duplicate := await _find_duplicate(url, **find_kwargs):
-                            return _duplicate_receipt(duplicate)
-                project_key = extract_project_key(url, f"{text}\n{content}", source) or project_key
-            if status == "NEEDS_GEMINI_WEB":
-                try:
-                    web_title, web_content, status, web_note = await recover_web(url, user_note or accompanying_text)
-                except Exception as exc:
-                    web_title, web_content, status, web_note = "", "", "FALLBACK", f"Gemini 联网失败（{type(exc).__name__}）"
-                note = "；".join(filter(None, (note, web_note)))
-                if status in {"PASS", "PARTIAL"} and web_content:
-                    title, content, channel, tier = web_title or title, web_content, "Gemini 联网", "Tier3-GeminiWeb"
-                else:
-                    status = "FALLBACK"
-            if status == "FALLBACK":
-                tier, analyze = "Tier4-Fallback", False
+                status = "FALLBACK"
+        if status == "FALLBACK":
+            tier, analyze = "Tier4-Fallback", False
 
-    # #10 PDF 优先文本层；#2 视频超大时按需抽帧降级
+    # PDF 优先文本层；视频分类只取有限预览图。
     model_media_parts: list[tuple[bytes, str]] | None = None
     model_media_bytes = media_bytes
     model_media_mime = media.mime_type if media else None
@@ -480,23 +516,17 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
             model_media_mime = None
             note = "；".join(filter(None, (note, "PDF 优先提取文本层")))
     elif input_type == "Video" and media_bytes:
-        inline_limit = int(env("VIDEO_INLINE_MAX_BYTES") or 18 * 1024 * 1024)
-        duration_limit = int(env("VIDEO_INLINE_MAX_SECONDS") or 45)
-        too_long = bool(media.duration and media.duration > duration_limit)
-        if len(media_bytes) > inline_limit or too_long or classify_video_intent(user_note or accompanying_text) == "visual_steps":
-            frames = extract_frames_from_bytes(media_bytes, os.path.splitext(media.file_name)[1], media.duration)
+        # Generic saves never send the original video to a model. Explicit requests took the evidence route above.
+        model_media_bytes = model_media_mime = None
+        if not use_local:
+            frames = await asyncio.to_thread(extract_frames_from_bytes, media_bytes, os.path.splitext(media.file_name)[1],
+                                             media.duration, max_frames=3)
             if frames:
-                model_media_parts = [(b, m) for _, b, m in frames]
-                model_media_bytes = None
-                model_media_mime = None
+                model_media_parts = [(frame, mime) for _, frame, mime in frames]
                 tier = "Video-Keyframes"
-                reason_tag = "关键帧拆解" if classify_video_intent(user_note or accompanying_text) == "visual_steps" else (
-                    f"超 {duration_limit}s 抽帧降本" if too_long else "大视频抽帧"
-                )
-                note = "；".join(filter(None, (note, f"{reason_tag}：已抽取 {len(frames)} 帧关键画面分析")))
-            elif len(media_bytes) > inline_limit:
-                note = "；".join(filter(None, (note, "视频体积超出内联分析上限且未安装 ffmpeg，已留存原附件")))
-                status, tier, analyze = "FALLBACK", "Tier4-Fallback", False
+                note = f"已抽取 {len(frames)} 张画面用于分类"
+            else:
+                content = f"文件名：{media.file_name}。无法解码预览画面，只能按文件名和随附文字分类。"
 
     if analyze and over_budget and (user_ctx and user_ctx.quota_policy == "stop"):
         note = "；".join(filter(None, (note, budget_msg)))
@@ -521,8 +551,8 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
                 a_kwargs["url"] = url
             if is_public:
                 a_kwargs["is_public_only"] = True
-            if over_budget:
-                a_kwargs["force_complex"] = False
+            if use_local:
+                a_kwargs["local_only"] = True
             if user_ctx is not None:
                 a_kwargs.update(tenant_id=tenant_id, request_key=req_key, **cat_kwargs)
             result, _, model = await analyze_content(source, title, model_content, user_note, status, **a_kwargs)
@@ -531,9 +561,10 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
             note = "；".join(filter(None, (note, f"AI 分类暂不可用（{type(exc).__name__}）")))
             status, tier, analyze = "AI_PENDING", "Tier4-Fallback", False
 
-    if not analyze and "result" not in locals():
+    if not analyze:
         categories, _ = await get_categories(**cat_kwargs)
-        fallback = match_category(categories, "")
+        fallback = choose_category(categories, url=url, title=title, content=content, user_note=user_note,
+                                   user_hashtags=user_tags) or pending_category(categories)
         summary = "AI 分类暂不可用，已留存原始素材，待整理。" if status == "AI_PENDING" else "原始内容暂时无法读取，已留存可用素材。"
         result = AnalysisResult(
             title=truncate(title or text.strip() or url or "待整理归档", 40),
@@ -596,8 +627,6 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
     }
     if project_key:
         save_kwargs["project_key"] = project_key
-    if extra_blocks:
-        save_kwargs["extra_blocks"] = extra_blocks
     if scope is not None:
         save_kwargs["scope"] = scope
 
@@ -658,7 +687,11 @@ async def _archive_album(members: list[dict], *, user_ctx: UserContext | None = 
             except Exception as exc:
                 download_errors[m.message_id] = f"{m.media.file_name} 下载失败（{type(exc).__name__}）"
 
-    units = await plan_knowledge_units(parsed_members, downloaded, llm_planner=plan_album_units_llm)
+    over_budget, _ = _budget_status(user_ctx)
+    requested_tags = [tag for member in parsed_members if not member.forward
+                      for tag in re.findall(r"(?<!\w)#([\w]+)", member.text)]
+    album_local = over_budget or local_archive_requested(requested_tags)
+    units = await plan_knowledge_units(parsed_members, downloaded, llm_planner=None if album_local else plan_album_units_llm)
     url_fetch_cache: dict[str, object] = {}
     summary_lines = [f"📦 相册已归档（共 {len(parsed_members)} 条素材 → {len(units)} 篇笔记）"]
     any_degraded = False
@@ -716,6 +749,8 @@ async def _archive_album(members: list[dict], *, user_ctx: UserContext | None = 
                     channel = cached_fetch.channel
                     fetched_model_content = getattr(cached_fetch, "model_content", None)
                     reference_links = getattr(cached_fetch, "reference_links", ())
+                    if status == "NEEDS_GEMINI_WEB" and album_local:
+                        status, note = "PARTIAL", "已按本地归档或额度设置保留来源，网页正文暂缺"
                     if status == "NEEDS_GEMINI_WEB":
                         try:
                             wt, wc, ws, wn = await recover_web(url, user_note or accompanying_text)
@@ -733,7 +768,7 @@ async def _archive_album(members: list[dict], *, user_ctx: UserContext | None = 
             if not unit_attachments and not content:
                 status = "FALLBACK"
 
-        model_media = [(b, mime) for b, mime, _ in unit_attachments if mime.startswith(("image/", "audio/", "video/")) or mime == "application/pdf"]
+        model_media = [(b, mime) for b, mime, _ in unit_attachments if mime.startswith(("image/", "audio/")) or mime == "application/pdf"]
         model_content = content if fetched_model_content is None else "\n\n".join(filter(None, (mats["plain_text"], fetched_model_content)))
         if forwarded_text:
             model_content = "\n\n".join(filter(None, (f"【Telegram 转发内容】\n{forwarded_text}", model_content)))
@@ -745,13 +780,16 @@ async def _archive_album(members: list[dict], *, user_ctx: UserContext | None = 
                 "user_hashtags": user_tags,
                 "url": url,
             }
+            if album_local:
+                a_kwargs["local_only"] = True
             if user_ctx is not None:
                 a_kwargs.update(tenant_id=tenant_id, **cat_kwargs)
             result, _, _ = await analyze_content(source, title or unit.topic, model_content, user_note, status, **a_kwargs)
         except Exception as exc:
             log.warning("相册单元 AI 分类失败：%s", type(exc).__name__)
             categories, _ = await get_categories(**cat_kwargs)
-            fallback = match_category(categories, "")
+            fallback = choose_category(categories, url=url, title=title, content=content, user_note=user_note,
+                                       user_hashtags=user_tags) or pending_category(categories)
             status = "AI_PENDING"
             any_degraded = True
             note = "；".join(filter(None, (note, f"AI 分类暂不可用（{type(exc).__name__}）")))
@@ -853,6 +891,8 @@ async def _append_late_album_member(album_key: str, message: dict, *, user_ctx: 
         model_bytes = media_bytes
         model_mime = member.media.mime_type if member.media else None
         model_text = "" if member.forward else member.text
+        if member.media and member.media.input_type == "Video":
+            model_bytes = model_mime = None
         if member.media and member.media.input_type == "PDF" and media_bytes:
             if pdf_text := extract_pdf_text_layer(media_bytes):
                 model_text = pdf_text
@@ -865,6 +905,9 @@ async def _append_late_album_member(album_key: str, message: dict, *, user_ctx: 
                 "input_type": member.media.input_type if member.media else "Text",
                 "user_hashtags": [],
             }
+            own_tags = re.findall(r"(?<!\w)#([\w]+)", user_note)
+            if _budget_status(user_ctx)[0] or local_archive_requested(own_tags):
+                a_kwargs["local_only"] = True
             if user_ctx is not None:
                 a_kwargs.update(tenant_id=tenant_id, request_key=f"tg-late:{tenant_id}:{msg_id}", **cat_kwargs)
             late_res, _, _ = await analyze_content(
@@ -927,10 +970,7 @@ async def _handle_note_reply(message: dict, target: dict, note: str, *, user_ctx
         await reply(chat_id, "请回复自己在当前聊天里已归档的原消息，并在「批注：」后填写内容。", message_id)
         return True
     try:
-        if user_ctx is not None and get_user_configs():
-            page_url = await append_telegram_note(chat_id, target_id, message_id, note, scope=_ctx_scope(user_ctx))
-        else:
-            page_url = await append_telegram_note(chat_id, target_id, message_id, note)
+        page_url = await append_telegram_note(chat_id, target_id, message_id, note, scope=_ctx_scope(user_ctx))
     except Exception as exc:
         log.warning("Telegram 批注写入失败：%s", type(exc).__name__)
         await reply(chat_id, "批注暂未写入，请稍后重试。", message_id)
@@ -954,7 +994,7 @@ async def _resolve_clip_for_action(target_id: str, ctx: UserContext) -> dict | N
 async def _handle_callback_query(cb: dict) -> bool:
     cb_id = str(cb.get("id") or "")
     user_id = (cb.get("from") or {}).get("id")
-    ctx = resolve_user_context(user_id)
+    ctx = resolve_user_context(user_id) if type(user_id) is int else None
     if ctx is None:
         if cb_id:
             await tg_call("answerCallbackQuery", {"callback_query_id": cb_id, "text": "未授权操作", "show_alert": True})
@@ -980,6 +1020,10 @@ async def _handle_callback_query(cb: dict) -> bool:
             await reply(chat_id, result_text, msg.get("message_id"))
     elif action == "tag":
         result_text = f"修改标签请发送：/retag {clip['page_id']} 标签1 标签2"
+        if chat_id:
+            await reply(chat_id, result_text, msg.get("message_id"))
+    elif action == "deep" and (_budget_status(ctx)[0] or local_archive_requested()):
+        result_text = "当前使用本地归档模式或本月模型额度已用完，已保留原归档。"
         if chat_id:
             await reply(chat_id, result_text, msg.get("message_id"))
     elif action == "deep":
@@ -1034,6 +1078,8 @@ async def _process_message(update: dict) -> bool:
     chat_id = message["chat"]["id"]
     message_id = message.get("message_id")
     user_id = (message.get("from") or {}).get("id")
+    if type(user_id) is not int:
+        return True
     text = message.get("text") or message.get("caption") or ""
     entities = message.get("entities") or message.get("caption_entities") or []
 
@@ -1167,7 +1213,7 @@ async def _process_message(update: dict) -> bool:
         return True
 
     # #5 相册聚合路径
-    if mgid := message.get("media_group_id"):
+    if (mgid := message.get("media_group_id")) and not requested_video(text, entities, message, media):
         async def mark_arrived(m_dict: dict) -> None:
             await set_reaction(chat_id, m_dict.get("message_id"), "👀")
 
@@ -1239,19 +1285,23 @@ async def _process_message(update: dict) -> bool:
     return reaction != "👎"
 
 
-async def process_update(update: dict) -> None:
-    """Webhook 与本地轮询共用。失败或取消时释放 update ID，允许重新处理。"""
+async def process_update(update: dict) -> bool:
+    """A completed replay can be acknowledged. A concurrent delivery must retry."""
     update_id = update.get("update_id")
     if update_id is None:
-        await _process_message(update)
-        return
-    if not await _claim_update(update_id):
-        return
+        return await _process_message(update)
+    claim = await _claim_update(update_id)
+    if claim != "claimed":
+        return claim == "done"
     completed = False
     try:
         completed = await _process_message(update)
+        return completed
     finally:
         await _finish_update(update_id, completed)
+
+
+mount_worker(app, process_update)
 
 
 def configured_channels() -> list[str]:
@@ -1294,16 +1344,18 @@ async def process_pending_jobs(limit: int = 10) -> list[dict]:
             break
         ctx = resolve_user_context(job["tenant_id"] if job["tenant_id"] else None)
         if ctx is None:
-            store.fail_job(job["job_id"], "无效租户上下文", retryable=False)
+            store.fail_job(job["job_id"], "无效租户上下文", retryable=False, attempt=job["attempts"])
             results.append({"job_id": job["job_id"], "status": "dead"})
             continue
         try:
             req = IngestRequest.model_validate_json(job["payload_json"])
-            out = await _execute_ingest_payload(req, ctx)
-            store.complete_job(job["job_id"], page_url=out.get("url", ""), fetch_tier="Ingest")
+            out = await asyncio.wait_for(_execute_ingest_payload(req, ctx), timeout=270)
+            if out.get("ok") is False:
+                raise RuntimeError("Archive incomplete")
+            store.complete_job(job["job_id"], page_url=out.get("url", ""), fetch_tier="Ingest", attempt=job["attempts"])
             results.append({"job_id": job["job_id"], "status": "done", "url": out.get("url", "")})
         except Exception as exc:
-            status = store.fail_job(job["job_id"], f"{type(exc).__name__}: {exc}")
+            status = store.fail_job(job["job_id"], type(exc).__name__, attempt=job["attempts"])
             results.append({"job_id": job["job_id"], "status": status})
     return results
 
@@ -1320,8 +1372,7 @@ async def telegram_webhook(request: Request,
     if not secret or not hmac.compare_digest(x_telegram_bot_api_secret_token or "", secret):
         raise HTTPException(status_code=403, detail="Invalid secret token")
     update = await request.json()
-    await process_update(update)  # 同步处理完再返回 200，按请求计费模式下 CPU 不会被冻结
-    return {"ok": True}
+    return await accept_update(update, process_update)
 
 
 @app.post("/clip")
@@ -1367,6 +1418,8 @@ async def post_ingest(payload: IngestRequest, request: Request,
         f"{ctx.user_id}:{canon}:{payload.title}:{payload.text[:200]}".encode("utf-8")
     ).hexdigest()[:32]
     if payload.async_queue:
+        if env("K_SERVICE"):
+            raise HTTPException(409, "Cloud Run 的 /ingest 请使用 async_queue=false 同步归档。")
         job, created = get_store().enqueue_job(
             tenant_id=ctx.user_id, idempotency_key=idem, source_type=payload.source_type,
             canonical_url=canon, payload=payload.model_dump(),

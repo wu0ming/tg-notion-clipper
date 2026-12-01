@@ -145,7 +145,7 @@ DOMAIN_DROP = {
     "www.reddit.com": {"share_id", "context", "rdt"},
 }
 VIDEO_LINK_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be",
-                    "bilibili.com", "www.bilibili.com", "m.bilibili.com", "b23.tv"}
+                    "bilibili.com", "www.bilibili.com", "m.bilibili.com", "b23.tv", "bili2233.cn"}
 WECHAT_KEEP = ["__biz", "mid", "idx", "sn"]  # 微信长链接只有这 4 个参数决定文章身份，其余均为会话/追踪参数
 
 
@@ -270,7 +270,7 @@ def detect_source(url: str) -> str:
         return "GitHub"
     if host in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}:
         return "YouTube"
-    if host in {"bilibili.com", "www.bilibili.com", "m.bilibili.com", "b23.tv"}:
+    if host in {"bilibili.com", "www.bilibili.com", "m.bilibili.com", "b23.tv", "bili2233.cn"}:
         return "Bilibili"
     return "Web"
 
@@ -394,7 +394,8 @@ def format_timestamp(seconds: float | int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def build_video_step_blocks(steps: list[dict], image_upload_ids: dict[int, str] | None = None) -> list[dict]:
+def build_video_step_blocks(steps: list[dict], image_upload_ids: dict[int, str] | None = None,
+                            clip_upload_ids: dict[int, str] | None = None) -> list[dict]:
     """渲染 #4 视频图文步骤（带可点击时间戳、讲解、注意事项与真实关键帧）。"""
     if not steps:
         return []
@@ -413,6 +414,9 @@ def build_video_step_blocks(steps: list[dict], image_upload_ids: dict[int, str] 
             ts_url = step.get("timestamp_url") or ""
             rt = rich_text(f"[{ts_label}] ", link_url=ts_url) + rt
         blocks.append({"object": "block", "type": "heading_3", "heading_3": {"rich_text": rt}})
+        if evidence := step.get("evidence_source"):
+            blocks.append({"object": "block", "type": "paragraph", "paragraph": {
+                "rich_text": rich_text(f"定位依据：{evidence}")}})
         if explanation := (step.get("explanation") or "").strip():
             for piece in chunk_text(explanation, 1800)[:4]:
                 blocks.append({"object": "block", "type": "paragraph",
@@ -433,6 +437,12 @@ def build_video_step_blocks(steps: list[dict], image_upload_ids: dict[int, str] 
                 "type": "file_upload",
                 "file_upload": {"id": upload_map[frame_idx]},
                 "caption": rich_text(cap),
+            }})
+        clip_idx = step.get("clip_index")
+        if clip_upload_ids and clip_idx in clip_upload_ids:
+            blocks.append({"object": "block", "type": "video", "video": {
+                "type": "file_upload", "file_upload": {"id": clip_upload_ids[clip_idx]},
+                "caption": rich_text(f"动作短片 · {format_timestamp(step.get('clip_sec', start_s or 0))}"),
             }})
     return blocks
 

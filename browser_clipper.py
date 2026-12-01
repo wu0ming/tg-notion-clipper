@@ -91,6 +91,8 @@ def _markdown_document(clip: BrowserClip) -> str:
 
 async def archive_browser_clip(clip: BrowserClip, *, user_id: int | None = None) -> dict:
     ctx = resolve_user_context(user_id) if user_id is not None else None
+    if user_id is not None and ctx is None:
+        raise PermissionError("该用户未配置可用的归档知识库")
     scope = ctx.notion_scope() if ctx is not None else None
     tenant_id = ctx.user_id if ctx is not None else 0
 

@@ -14,7 +14,7 @@ import sys
 import httpx
 
 from config import env, BASE_DIR
-from category_config import load_yaml_rules, F_NAME, F_DESC, F_FOCUS, F_TAGS, F_ENABLED, F_ORDER, F_SUGGESTED_TAGS
+from category_config import load_yaml_rules, F_NAME, F_DESC, F_FOCUS, F_TAGS, F_ENABLED, F_ORDER, F_SUGGESTED_TAGS, F_KEYWORDS
 from notion_writer import NOTION_API, NOTION_VERSION, _clean_id
 from template_config import TEMPLATE_PAGE_NAMES, default_template_seed_blocks
 
@@ -51,6 +51,7 @@ CONFIG_SCHEMA = {
     F_DESC: {"rich_text": {}},
     F_FOCUS: {"rich_text": {}},
     F_TAGS: {"rich_text": {}},
+    F_KEYWORDS: {"rich_text": {}},
     F_SUGGESTED_TAGS: {"multi_select": {}},
     F_ENABLED: {"checkbox": {}},
     F_ORDER: {"number": {"format": "number"}},
@@ -95,6 +96,7 @@ def _seed_config(client: httpx.Client, ds_id: str, cats: list[dict]) -> None:
                 F_DESC: {"rich_text": rt(c["description"])},
                 F_FOCUS: {"rich_text": rt(c["extraction_focus"])},
                 F_TAGS: {"rich_text": rt(c["tagging_rule"])},
+                F_KEYWORDS: {"rich_text": rt("、".join(c.get("match_keywords", [])))},
                 F_SUGGESTED_TAGS: {"multi_select": [{"name": tag} for tag in c["suggested_tags"]]},
                 F_ENABLED: {"checkbox": True},
                 F_ORDER: {"number": i},
@@ -103,8 +105,7 @@ def _seed_config(client: httpx.Client, ds_id: str, cats: list[dict]) -> None:
         print(f"  分类 {i}「{c['name']}」{state}")
 
 
-def upgrade_archive_schema(client: httpx.Client, db_id: str, label: str) -> None:
-    from notion_writer import _clean_id
+def upgrade_archive_schema(client: httpx.Client, db_id: str, label: str, *, categories: bool = False) -> None:
     cleaned = _clean_id(db_id)
     db_resp = client.get(f"{NOTION_API}/databases/{cleaned}")
     if db_resp.status_code < 400:
@@ -122,6 +123,8 @@ def upgrade_archive_schema(client: httpx.Client, db_id: str, label: str) -> None
         "ProjectKey": {"rich_text": {}},
         "AlbumKey": {"rich_text": {}},
     }
+    if categories:
+        desired_new = {F_KEYWORDS: CONFIG_SCHEMA[F_KEYWORDS]}
     for col, spec in desired_new.items():
         if col not in existing:
             patch_props[col] = spec
@@ -131,7 +134,7 @@ def upgrade_archive_schema(client: httpx.Client, db_id: str, label: str) -> None
         "InputType": INPUT_TYPES,
         "FetchTier": FETCH_TIERS,
     }
-    for col, needed in select_additions.items():
+    for col, needed in ({} if categories else select_additions).items():
         if col in existing and existing[col].get("type") == "select":
             cur_opts = existing[col]["select"].get("options", [])
             cur_names = {o.get("name") for o in cur_opts}
@@ -184,6 +187,8 @@ def main(with_inbox: bool = False, user_id: str = "", parent_page: str = "", upg
                 upgrade_archive_schema(client, arch, "归档总表")
             if inbox := env("NOTION_DB_INBOX"):
                 upgrade_archive_schema(client, inbox, "归档收件箱")
+            if cfg_db := env("NOTION_DB_CONFIG"):
+                upgrade_archive_schema(client, cfg_db, "分类配置", categories=True)
             if with_template and not env("NOTION_PAGE_TEMPLATE"):
                 parent = parent_page or env("NOTION_PARENT_PAGE_ID")
                 if not parent and (arch := env("NOTION_DB_ARCHIVE")):

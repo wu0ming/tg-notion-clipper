@@ -206,6 +206,7 @@ class _AlbumSession:
     members: dict[int, dict] = field(default_factory=dict)
     event: asyncio.Event = field(default_factory=asyncio.Event)
     done_future: asyncio.Future | None = None
+    accepting: bool = True
     started_at: float = field(default_factory=time.monotonic)
     last_added_at: float = field(default_factory=time.monotonic)
 
@@ -252,20 +253,22 @@ class AlbumCoordinator:
         except Exception:
             store = None
 
+        late = False
         async with self._lock_for(loop):
             existing = self._sessions.get(session_key)
             if existing is not None:
-                existing.members[msg_id] = message
-                existing.last_added_at = time.monotonic()
-                existing.event.set()
+                if existing.accepting:
+                    existing.members[msg_id] = message
+                    existing.last_added_at = time.monotonic()
+                    existing.event.set()
+                else:
+                    late = msg_id not in existing.members
                 fut = existing.done_future
                 leader = False
             elif key in self._completed or (store and store.get_album_units(key, user_id)):
-                if on_late is not None:
-                    res = await on_late(key, message)
-                    if res is not None:
-                        return res[0], res[1], True
-                return None
+                late = True
+                leader = False
+                fut = None
             else:
                 fut = loop.create_future()
                 existing = _AlbumSession(album_key=key, user_id=user_id, chat_id=chat_id, done_future=fut)
@@ -275,11 +278,18 @@ class AlbumCoordinator:
 
         if not leader:
             if fut is not None:
-                await fut
+                receipt, reaction = await asyncio.shield(fut)
+                if reaction == "👎":
+                    return receipt, reaction, False
+            if late and on_late is not None:
+                res = await on_late(key, message)
+                if res is not None:
+                    return res[0], res[1], True
             return None
 
         silence = float(env("ALBUM_SILENCE_SECONDS") or 2.0)
         max_wait = float(env("ALBUM_MAX_WAIT_SECONDS") or 8.0)
+        receipt, reaction = "相册尚未归档", "👎"
         try:
             while True:
                 existing.event.clear()
@@ -294,8 +304,7 @@ class AlbumCoordinator:
                     break
 
             async with self._lock_for(loop):
-                self._sessions.pop(session_key, None)
-                self._completed[key] = time.monotonic()
+                existing.accepting = False
                 members = [existing.members[k] for k in sorted(existing.members)]
 
             receipt, reaction = await on_ready(members)
@@ -303,8 +312,12 @@ class AlbumCoordinator:
         finally:
             async with self._lock_for(loop):
                 self._sessions.pop(session_key, None)
-            if fut and not fut.done():
-                fut.set_result(True)
+                if reaction != "👎":
+                    self._completed[key] = time.monotonic()
+                    if len(self._completed) > 500:
+                        self._completed.pop(next(iter(self._completed)))
+                if fut and not fut.done():
+                    fut.set_result((receipt, reaction))
 
 
 coordinator = AlbumCoordinator()

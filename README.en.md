@@ -39,13 +39,13 @@ Install Tampermonkey and obtain the [userscript](browser/tg-notion-clipper.user.
 
 [![tg-notion-clipper V2.3 workflow and deployment status (Chinese)](docs/preview.png)](https://wu0ming.github.io/tg-notion-clipper/)
 
-[Interactive architecture diagram (Chinese)](https://wu0ming.github.io/tg-notion-clipper/) · [Alternative preview](https://htmlpreview.github.io/?https://github.com/wu0ming/tg-notion-clipper/blob/main/docs/index.html)
+[Interactive product and video demo (Chinese)](https://wu0ming.github.io/tg-notion-clipper/) · [Alternative preview](https://htmlpreview.github.io/?https://github.com/wu0ming/tg-notion-clipper/blob/main/docs/index.html)
 
 | Status | Capability | Details |
 | :--- | :--- | :--- |
 | Deployed | Cloud Run container runtime | Bundled `ffmpeg`, `yt-dlp`, `youtube-transcript-api` and `cryptography` (1 GiB memory, request-based billing, scales to zero). |
 | Deployed | [#5 Album aggregation and per-image recognition](https://github.com/wu0ming/tg-notion-clipper/issues/5) | Quiet-window aggregation, grouping using `#合并` / `#拆分` / `#独立` (merge/split/standalone), independent visual recognition for every image including late arrivals, and cross-source merging via `ProjectKey`. |
-| Deployed | [#2/#4 Video files and video links](https://github.com/wu0ming/tg-notion-clipper/issues/4) | Direct analysis of Telegram videos; automatic `ffmpeg` frame extraction for large files; subtitle-first YouTube/Bilibili retrieval and on-demand keyframes for instructions such as `动作`, `拆解`, `步骤`, `截图` (actions, breakdown, steps, screenshots). |
+| Candidate release | [#2/#4 Video files and video links](https://github.com/wu0ming/tg-notion-clipper/issues/4) | Locate requested moments using captions, chapters, on-screen text or explicit times. Save time-linked evidence, JPEGs and optional silent MP4s. |
 | Deployed | [#6 L0 routing, Flex and public/private separation](https://github.com/wu0ming/tg-notion-clipper/issues/6) | Local routing without model overhead; `GEMINI_SERVICE_TIER=flex` for discounted inference with automatic `standard` fallback on timeout; separate API keys for public and private inputs. |
 | Deployed | [#11 Six entity templates and PDF text extraction](https://github.com/wu0ming/tg-notion-clipper/issues/11) | Structured fields for open-source projects, research papers, software tools, industry reports, video tutorials and general content; local PDF text extraction first. |
 | Deployed | [#12 Corrections, search and stateless fallback](https://github.com/wu0ming/tg-notion-clipper/issues/12) | Inline buttons, explicit hashtag preservation, `/find`, `/recent`, `/retag`, `/stats`; falls back to Notion after a cold start clears the SQLite hot index. |
@@ -63,7 +63,7 @@ Install Tampermonkey and obtain the [userscript](browser/tg-notion-clipper.user.
   - **General web extraction:** prioritize services with monthly free quotas: **Tavily Extract → Firecrawl → ZenRows → Jina Reader (with `JINA_TOKEN_BUDGET`) → direct HTML → Gemini URL Context fallback**.
 - **Media and album recognition** ([`album_aggregator.py`](album_aggregator.py) and [`gemini_processor.py`](gemini_processor.py))
   - Every image in an album receives independent visual recognition and OCR before the combined classification. Late arrivals caused by Telegram webhook delays are recognized separately and update `InputType=Album`.
-  - Voice/audio transcription, text-layer-first PDF extraction and automatic video analysis, including `ffmpeg` sampling for files over 18 MB. Original files or video blocks are uploaded to Notion where supported (Bot download limit: 20 MB).
+  - Voice/audio transcription, text-layer-first PDF extraction and bounded video handling. Ordinary video classification samples at most three frames. Targeted archival uses time evidence and optional clips.
 - **Source separation and prominent personal notes** ([`telegram_source.py`](telegram_source.py) and [`notion_writer.py`](notion_writer.py))
   - Telegram `forward_origin` / `forward_*` metadata distinguishes forwarded messages from direct messages. Forwarded text and its source are kept in separate sections, not treated as personal notes.
   - Captions accompanying links or media sent directly by the user are recognized as personal notes even without the `批注：` prefix. They appear as a prominent yellow callout (`📝 个人批注`) and are identified in Notion channel metadata and Telegram receipts. Reply to your archived original message with `批注：...` to append a note.
@@ -217,18 +217,11 @@ Public repositories, issues, PRs and releases are accessible via anonymous REST.
 2. Set `GITHUB_TOKEN=github_pat_...` in `.env`.
 3. Run the read-only check: `python tests/live_check.py --github-discussion https://github.com/vercel/next.js/discussions/48110`. If successful, run `deploy.ps1`; the token is packaged securely in `CLIPPER_SECRETS` without consuming an extra secret slot.
 
-#### D. Video parameters and Cloud Run limitations
+#### D. Video evidence and delivery
 
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `VIDEO_MAX_KEYFRAMES` | `8` | Maximum frames per instruction-driven video breakdown |
-| `VIDEO_MAX_DURATION_SEC` | `1800` | Maximum linked-video duration eligible for `yt-dlp` frame extraction, in seconds |
-| `VIDEO_INLINE_MAX_SECONDS` | `45` | Longer uploaded Telegram videos are sampled using containerized `ffmpeg` to reduce input tokens |
-| `VIDEO_INLINE_MAX_BYTES` | `18874368` (18 MB) | Larger Telegram videos are sampled using `ffmpeg` rather than sent whole |
+Send a video and your request together, or reply to your source message. Ask for a timestamp range, a specific exercise, or a set of movements. The default budget is four matches, four seconds per silent MP4, 16 MiB of downloaded media and a 15-minute source. The default image includes FFmpeg and Chinese Tesseract. Explicit timestamp mode skips source media downloads. Missing evidence is flagged for follow-up. See the [worked example and local transcription guide](docs/VIDEO_ARCHIVE.md) · [upstream components and evaluation](docs/OPEN_SOURCE_CHOICES.md).
 
-- **Multimodal token savings:** direct video and second-pass album synthesis default to `MEDIA_RESOLUTION_LOW` (roughly 65–76% lower media input tokens); single images and per-image OCR use `MEDIA_RESOLUTION_MEDIUM` (roughly 51% lower). Ordinary short videos default to `gemini-3.5-flash-lite` with `flex`. Explicit instructions such as `精读`, `深挖`, `步骤`, `拆解` (deep read, dig deeper, steps, breakdown), or large files, trigger escalation to more capable models and higher resolutions. These figures reflect the existing project documentation, not guaranteed savings.
-- **YouTube IP restrictions:** Cloud Run uses Google data-center IPs. Subtitle extraction without video downloads often works, but if YouTube challenges `yt-dlp` traffic, the pipeline keeps available subtitles and timestamped chapters under `PARTIAL` status. Public Bilibili videos and Telegram-uploaded videos are not subject to that specific YouTube restriction.
-- **Web extraction:** the Cloud Run image does not require Node.js or `DEFUDDLE_ENABLED`; the six-stage Python extraction chain is included.
+Set `CLASSIFICATION_MODE=local` or use `#仅归档` for rule-based classification and source excerpts. Set keywords per Notion category in the optional text property `匹配关键词`; send `/reload` to refresh the rules. Check a rules file with `python category_config.py --check`.
 
 #### E. Custom Notion clipping templates
 
@@ -242,7 +235,7 @@ Public repositories, issues, PRs and releases are accessible via anonymous REST.
 #### F. Browser clipping, unified ingest and local tools
 
 - **Browser clipping (Tampermonkey):** install [`browser/tg-notion-clipper.user.js`](browser/tg-notion-clipper.user.js). Send `/clipkey` to the Telegram bot privately for a signed pairing code valid for 180 days and enter it into the script. Self-hosters must set the script's `endpoint` and `@connect` to their own Cloud Run domain.
-- **Unified `/ingest` and task queue:** external clients, such as shortcuts or RSS triggers, can call `POST /ingest` with `Authorization: Bearer <PAIRING_CODE>` or `X-Ingest-Secret: <INGEST_SECRET>` (falls back to `WEBHOOK_SECRET` if unset). Supports `async_queue=true` to enqueue tasks and `POST /jobs/run` to consume them.
+- **Unified `/ingest` and task queue.** Use synchronous ingestion on Cloud Run. External clients can authenticate with a pairing code or the ingest secret. Local persistent-disk installations also support queued ingestion. For durable Telegram delivery to the same Cloud Run service, see the [Cloud Tasks setup](docs/TELEGRAM_DELIVERY.md).
 - **Local offline tools** (operate on the local SQLite database `data/clipper.db` or export directory):
   - `python mcp_server.py`: isolated MCP stdio search and note-appending service for Claude Desktop, Cursor and Antigravity.
   - `python markdown_mirror.py --user-id <TG_ID> --out ./mirror`: incremental Obsidian/Markdown backlink mirror export.
@@ -258,7 +251,7 @@ Public repositories, issues, PRs and releases are accessible via anonymous REST.
 | Send a link/attachment with your own caption | Direct captions become prominent yellow personal-note callouts (`📝 个人批注`) and guide classification, even without `批注：`; forwarded content remains separate |
 | Reply to your archived original message with `批注：内容` | Append a note to the original Notion page (requires the `TelegramKey` archive column) |
 | Send images or albums | Per-image visual recognition; use `#合并`, `#拆分` or `#独立` for merge, split or standalone grouping |
-| Send a video or video link | Direct multimodal analysis or frame sampling for large files; add `步骤`, `拆解` or `截图` for illustrated keyframe steps |
+| Send a video or video link | Attach an instruction to a link or file to save time evidence, selected frames and optional short clips |
 | Send PDF, voice or plain text | Extract PDF text first, transcribe voice, archive plain text as `Note` |
 | `#标签` | Preserve explicit hashtags |
 | `/find <keyword>` · `/recent [N]` | Search local FTS5 index; fall back to Notion after Cloud Run cold starts |

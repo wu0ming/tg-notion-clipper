@@ -9,3 +9,6 @@ google-genai>=1.0.0
 yt-dlp>=2025.1.0
 youtube-transcript-api>=1.0.0
 cryptography>=44.0.0
+google-auth[requests]>=2.35,<3
+Pillow>=10,<14
+pysubs2>=1.7,<2

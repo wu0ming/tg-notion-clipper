@@ -9,3 +9,6 @@ tests/
 data/
 *.db*
 .git/
+models/
+video-exports/
+users.json

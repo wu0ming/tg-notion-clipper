@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from category_config import configuration_scope
 from config import env
 from utils import chunk_text, rich_text, truncate
 
@@ -35,7 +36,7 @@ CONTAINER_BLOCK_TYPES = frozenset({
 })
 log = logging.getLogger("clipper")
 
-_template_states: dict[str, dict[str, Any]] = {}
+_template_states: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 def clear_template_cache() -> None:
@@ -274,7 +275,7 @@ async def get_template(force: bool = False, *, template_page: str | None = None,
     from notion_writer import _clean_id, _get_client
     explicit_page = _clean_id(template_page or "") if template_page is not None else _clean_id(env("NOTION_PAGE_TEMPLATE"))
     scope_db = _clean_id(archive_db or env("NOTION_DB_ARCHIVE"))
-    cache_key = f"{explicit_page or scope_db}:{bool(notion_token)}"
+    cache_key = configuration_scope(f"{explicit_page}:{scope_db}", notion_token)
     state = _template_states.setdefault(
         cache_key, {"blocks": None, "loaded_at": 0.0, "source": "系统默认模板", "page_id": ""}
     )

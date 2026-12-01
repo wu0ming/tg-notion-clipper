@@ -101,7 +101,9 @@ class TestTelegramProvenance(unittest.IsolatedAsyncioTestCase):
               patch.object(app, "append_telegram_note", AsyncMock(return_value=self.saved_url)) as append):
             for reply_target in ({**target, "from": {"id": 555}}, {**target, "chat": {"id": 555}}, target):
                 self.assertTrue(await app._process_message({"message": {**baseline, "reply_to_message": reply_target}}))
-        append.assert_awaited_once_with(123, 6, 8, "补充说明")
+        append.assert_awaited_once()
+        self.assertEqual(append.await_args.args, (123, 6, 8, "补充说明"))
+        self.assertEqual(append.await_args.kwargs["scope"]["tenant_id"], 123)
         archive.assert_not_awaited()
         self.assertIn(self.saved_url, reply.call_args.args[1])
 

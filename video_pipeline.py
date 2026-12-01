@@ -2,28 +2,31 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
+import zlib
 import html
 import json
 import logging
 import re
 import shutil
-import subprocess
+import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, urlparse, urljoin
 import xml.etree.ElementTree as ET
 
 import httpx
 
 from config import env
+from video_evidence import SPAN, clean_instruction, description_chapters, select_steps
+from video_render import MediaBudget, VideoLimits, download_source, inspect_local, media_mode, render_steps
 from utils import build_video_step_blocks, canonical_video_id, format_timestamp
 
 log = logging.getLogger("clipper")
 
 VISUAL_STEPS_RE = re.compile(
-    r"动作|拆解|步骤|分步|截图|关键帧|图文|教程|康复|训练|实操|逐帧|设计细节|环节|(\d{1,2}:\d{2})",
+    r"动作|拆解|步骤|分步|截图|关键帧|图文|教程|康复|训练|实操|逐帧|设计细节|环节|短视频|短片|动图|片段|时间码|时间戳|定位|gif|screenshots?|keyframes?|clips?|(\d{1,2}:\d{2})",
     re.IGNORECASE,
 )
 DEEP_VIDEO_RE = re.compile(r"精读|深挖|逐字|完整分析", re.IGNORECASE)
@@ -52,6 +55,7 @@ class VideoAsset:
     keyframes: list[tuple[int, bytes, str]] = field(default_factory=list)
     media_bytes: bytes | None = None
     media_mime: str = ""
+    player_cid: int = 0
 
     def format_transcript(self, max_chars: int = 12000) -> str:
         lines = [f"[{format_timestamp(seg['start_sec'])}] {seg['text']}"
@@ -93,6 +97,7 @@ class VideoAsset:
             "description": self.description,
             "duration_sec": self.duration_sec,
             "part": self.part,
+            "player_cid": self.player_cid,
             "chapters": self.chapters,
             "transcript_segments": self.transcript_segments,
             "access_status": self.access_status,
@@ -103,12 +108,12 @@ class VideoAsset:
     def from_cache_dict(cls, data: dict) -> "VideoAsset":
         return cls(**{k: v for k, v in data.items() if k in {
             "source_type", "canonical_id", "url", "title", "author", "description",
-            "duration_sec", "part", "chapters", "transcript_segments", "access_status", "note",
+            "duration_sec", "part", "player_cid", "chapters", "transcript_segments", "access_status", "note",
         }})
 
 
 def classify_video_intent(user_note: str = "", *, is_direct_file: bool = False) -> str:
-    note = (user_note or "").strip()
+    note = clean_instruction(user_note)
     if VISUAL_STEPS_RE.search(note):
         return "visual_steps"
     if is_direct_file or DEEP_VIDEO_RE.search(note):
@@ -216,9 +221,15 @@ async def _fetch_youtube_asset(client: httpx.AsyncClient, url: str) -> VideoAsse
         # 1) Optional youtube-transcript-api (zero video download)
         try:
             from youtube_transcript_api import YouTubeTranscriptApi  # type: ignore
+            from requests import Session
+
+            class TimedSession(Session):
+                def request(self, method, url, **kwargs):
+                    kwargs["timeout"] = 5
+                    return super().request(method, url, **kwargs)
 
             def _get_transcript():
-                api = YouTubeTranscriptApi()
+                api = YouTubeTranscriptApi(http_client=TimedSession())
                 if hasattr(api, "fetch"):
                     fetched = api.fetch(vid, languages=["zh-Hans", "zh-Hant", "zh", "en"])
                     return [{"start_sec": int(item.start), "end_sec": int(item.start + item.duration), "text": item.text}
@@ -227,7 +238,7 @@ async def _fetch_youtube_asset(client: httpx.AsyncClient, url: str) -> VideoAsse
                 return [{"start_sec": int(r["start"]), "end_sec": int(r["start"] + r.get("duration", 0)), "text": r["text"]}
                         for r in rows]
 
-            asset.transcript_segments = await asyncio.to_thread(_get_transcript)
+            asset.transcript_segments = await asyncio.wait_for(asyncio.to_thread(_get_transcript), timeout=10)
         except ImportError:
             pass
         except Exception as exc:
@@ -293,35 +304,56 @@ async def _fetch_bilibili_asset(client: httpx.AsyncClient, url: str) -> VideoAss
         return asset
 
     params = {"bvid": vid} if vid.startswith("BV") else {"aid": vid[2:]}
-    headers = {**BROWSER_HEADERS, "Referer": "https://www.bilibili.com/"}
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}
     cid = 0
     try:
-        resp = await client.get("https://api.bilibili.com/x/web-interface/view", params=params, headers=headers, timeout=10.0)
-        resp.raise_for_status()
-        payload = resp.json()
-        if payload.get("code") != 0 or not payload.get("data"):
-            raise ValueError(payload.get("message") or f"code={payload.get('code')}")
-        data = payload["data"]
+        try:
+            resp = await client.get("https://api.bilibili.com/x/web-interface/view", params=params, headers=headers, timeout=5.0, follow_redirects=False)
+            resp.raise_for_status()
+            payload = resp.json()
+            if payload.get("code") != 0 or not payload.get("data"):
+                raise ValueError("No public metadata")
+            data = payload["data"]
+        except (httpx.HTTPError, ValueError):
+            # The public watch page also embeds the same metadata and the selected part's CID.
+            page = f"https://www.bilibili.com/video/{vid}/"
+            async with client.stream("GET", page, headers=headers, timeout=7, follow_redirects=False) as response:
+                response.raise_for_status()
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(body) + len(chunk) > 2_000_000:
+                        raise ValueError("Watch page too large")
+                    body.extend(chunk)
+            if body.startswith(b"\x1f\x8b"):
+                body = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(body, 2_000_000)
+            text = body.decode("utf-8", "replace")
+            state = re.search(r"window\.__INITIAL_STATE__\s*=\s*(?=\{)", text)
+            if not state:
+                raise ValueError("Missing player state")
+            data = json.JSONDecoder().raw_decode(text[state.end():])[0]["videoData"]
         asset.title = data.get("title") or ""
         asset.author = (data.get("owner") or {}).get("name") or ""
         asset.description = data.get("desc") or ""
         asset.duration_sec = int(data.get("duration") or 0)
         pages = data.get("pages") or []
         if pages:
-            idx = min(max(0, part - 1), len(pages) - 1)
+            if not 1 <= part <= len(pages):
+                raise ValueError("Unknown video part")
+            idx = part - 1
             cid = int(pages[idx].get("cid") or data.get("cid") or 0)
             if pages[idx].get("duration"):
                 asset.duration_sec = int(pages[idx]["duration"])
-            if len(pages) > 1:
-                asset.chapters = [{"title": p.get("part") or f"P{i}", "start_sec": 0}
-                                  for i, p in enumerate(pages[:30], 1)]
         else:
             cid = int(data.get("cid") or 0)
     except Exception as exc:
         asset.access_status = "FALLBACK"
         asset.note = f"B站信息获取失败：{type(exc).__name__}"
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        log.warning("B站视频信息获取失败：url=%s vid=%s exc=%s status=%s",
+                    url, vid, type(exc).__name__, status)
         return asset
 
+    asset.player_cid = cid
     if cid:
         try:
             sub_resp = await client.get(
@@ -329,7 +361,14 @@ async def _fetch_bilibili_asset(client: httpx.AsyncClient, url: str) -> VideoAss
                 params={**params, "cid": cid}, headers=headers, timeout=10.0,
             )
             if sub_resp.is_success:
-                subtitles = (((sub_resp.json().get("data") or {}).get("subtitle") or {}).get("subtitles") or [])
+                player_data = sub_resp.json().get("data") or {}
+                asset.chapters = [
+                    {"start_sec": int(p["from"]), "end_sec": int(p["to"]), "title": str(p["content"])}
+                    for p in (player_data.get("view_points") or [])[:100]
+                    if p.get("content") and isinstance(p.get("from"), (int, float)) and isinstance(p.get("to"), (int, float))
+                ]
+                subtitles = ((player_data.get("subtitle") or {}).get("subtitles") or [])
+                subtitles = sorted(subtitles, key=lambda s: not str(s.get("lan", "")).removeprefix("ai-").startswith("zh"))[:3]
                 for item in subtitles:
                     sub_url = item.get("subtitle_url") or ""
                     if sub_url.startswith("//"):
@@ -353,27 +392,74 @@ async def _fetch_bilibili_asset(client: httpx.AsyncClient, url: str) -> VideoAss
         asset.access_status = "PASS"
     else:
         asset.access_status = "PARTIAL"
-        notes.append("无公开字幕（仅元数据与简介）")
+        notes.append("无公开字幕")
     asset.note = "；".join(dict.fromkeys(notes))
     return asset
 
 
+SHORT_HOSTS = {"bili2233.cn", "www.bili2233.cn", "b23.tv", "bili22.cn", "bili23.cn", "bili33.cn"}
+BILI_HOSTS = {"www.bilibili.com", "bilibili.com", "m.bilibili.com"}
+
+
+async def expand_video_short_link(client: httpx.AsyncClient, url: str) -> str:
+    try:
+        for _ in range(6):
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or parsed.username or parsed.password or parsed.port not in (None, 443):
+                break
+            host = (parsed.hostname or "").lower()
+            if host in BILI_HOSTS and canonical_video_id(url):
+                vid, part = _parse_bilibili_id(url)
+                if vid and part > 0:
+                    return f"https://www.bilibili.com/video/{vid}" + (f"?p={part}" if part > 1 else "")
+                break
+            if host not in SHORT_HOSTS | {"www.bilibili.com", "m.bilibili.com", "bilibili.com", "bili.im"}:
+                break
+            location = ""
+            for timeout in (5, 7):
+                try:
+                    async with client.stream("GET", url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"},
+                                             follow_redirects=False, timeout=timeout) as response:
+                        if response.is_redirect:
+                            location = response.headers.get("location") or ""
+                    break
+                except httpx.TimeoutException:
+                    continue
+            if not location:
+                break
+            url = urljoin(url, location)
+    except (httpx.HTTPError, ValueError):
+        pass
+    return ""
+
+
 async def fetch_video_asset(client: httpx.AsyncClient, url: str, *, use_cache: bool = True) -> VideoAsset:
     """获取 YouTube / B站 VideoAsset，优先使用缓存和 Tier 1 无下载字幕接口。"""
+    original_url = url
+    if (urlparse(url).hostname or "").lower() in SHORT_HOSTS:
+        url = await expand_video_short_link(client, url)
+        if not url:
+            return VideoAsset("Bilibili", "", original_url, access_status="FALLBACK", note="B站短链未能解析至原视频。")
     cid = canonical_video_id(url)
     if use_cache and cid:
         try:
             from clip_store import get_store, store_available
             if store_available() and (cached := get_store().get_video_cache(cid)):
-                return VideoAsset.from_cache_dict(cached)
+                cached_asset = VideoAsset.from_cache_dict(cached)
+                if cached_asset.source_type != "Bilibili" or cached_asset.player_cid:
+                    return cached_asset
         except Exception:
             pass
 
     host = (urlparse(url).hostname or "").lower()
     if host in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}:
         asset = await _fetch_youtube_asset(client, url)
-    else:
+    elif host in BILI_HOSTS:
         asset = await _fetch_bilibili_asset(client, url)
+    else:
+        return VideoAsset("Web", "", original_url, access_status="FALLBACK", note="未识别的视频来源。")
+    if not asset.chapters and (asset.source_type != "Bilibili" or asset.part == 1):
+        asset.chapters = description_chapters(asset.description)
 
     if use_cache and cid and asset.access_status in {"PASS", "PARTIAL"}:
         try:
@@ -390,7 +476,7 @@ async def fetch_video_as_fetch_result(client: httpx.AsyncClient, url: str):
     asset = await fetch_video_asset(client, url)
     return FetchResult(
         source_type=asset.source_type,
-        clean_url=url,
+        clean_url=asset.url,
         title=asset.title or url,
         content=asset.render_archive_text(),
         status=asset.access_status,
@@ -400,164 +486,222 @@ async def fetch_video_as_fetch_result(client: httpx.AsyncClient, url: str):
     )
 
 
-def _dedup_frames(frames: list[tuple[int, bytes, str]]) -> list[tuple[int, bytes, str]]:
-    seen: set[str] = set()
-    out = []
-    for sec, data, mime in frames:
-        digest = hashlib.sha256(data).hexdigest()
-        if digest not in seen:
-            seen.add(digest)
-            out.append((sec, data, mime))
-    return out
-
-
 def extract_frames_from_file(video_path: Path, target_secs: list[int]) -> list[tuple[int, bytes, str]]:
-    """使用 ffmpeg 在真实时间戳截取最多 768px 宽 JPEG 关键帧并做哈希去重。"""
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg or not video_path.exists():
-        return []
-    frames: list[tuple[int, bytes, str]] = []
-    with tempfile.TemporaryDirectory() as tmpdir:
-        for idx, sec in enumerate(target_secs):
-            out_path = Path(tmpdir) / f"frame_{idx}.jpg"
-            cmd = [
-                ffmpeg, "-y", "-ss", str(max(0, int(sec))), "-i", str(video_path),
-                "-frames:v", "1", "-vf", "scale='min(768,iw)':-2", "-q:v", "4", str(out_path),
-            ]
-            proc = subprocess.run(cmd, capture_output=True, timeout=20)
-            if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
-                frames.append((int(sec), out_path.read_bytes(), "image/jpeg"))
-    return _dedup_frames(frames)
+    """Compatibility entry for general (untargeted) direct video summaries."""
+    limits = replace(VideoLimits.from_env(), max_steps=8)
+    steps = [{"start_sec": max(0, int(sec)), "end_sec": max(0, int(sec)) + 1} for sec in target_secs[:8]]
+    frames, _, _ = render_steps(video_path, steps, "frames", limits)
+    seen = set()
+    unique = []
+    for item in frames:
+        key = hashlib.sha256(item[1]).digest()
+        if key not in seen:
+            unique.append(item)
+            seen.add(key)
+    return unique
 
 
 def extract_frames_from_bytes(video_bytes: bytes, suffix: str, duration_sec: int | None = None,
                               max_frames: int = 8) -> list[tuple[int, bytes, str]]:
     if not video_bytes or not shutil.which("ffmpeg"):
         return []
-    dur = max(10, int(duration_sec or 60))
-    step = max(2, dur // max(1, max_frames))
-    targets = list(range(1, dur, step))[:max_frames]
+    duration = max(1, int(duration_sec or 60))
+    count = min(8, max(1, int(max_frames)))
+    targets = list(range(min(1, duration - 1), duration, max(1, duration // count)))[:count]
     with tempfile.TemporaryDirectory() as tmpdir:
-        vid_path = Path(tmpdir) / f"input{suffix or '.mp4'}"
-        vid_path.write_bytes(video_bytes)
-        return extract_frames_from_file(vid_path, targets)
+        path = Path(tmpdir) / "source"
+        path.write_bytes(video_bytes)
+        return extract_frames_from_file(path, targets)
 
 
 async def extract_link_keyframes(url: str, target_secs: list[int], duration_sec: int = 0) -> tuple[list[tuple[int, bytes, str]], str]:
-    """按需使用 yt-dlp + ffmpeg 下载低清视频并截取真实关键帧；工具缺失或超时时明确降级。"""
-    max_dur = int(env("VIDEO_MAX_DURATION_SEC") or 1800)
-    if duration_sec and duration_sec > max_dur:
-        return [], f"视频时长 {duration_sec} 秒超出关键帧处理上限 {max_dur} 秒"
-    yt_dlp = shutil.which("yt-dlp")
-    ffmpeg = shutil.which("ffmpeg")
-    if not yt_dlp or not ffmpeg:
-        return [], "运行环境未安装 yt-dlp 或 ffmpeg，无法截取真实视频关键帧"
-    if not target_secs:
-        return [], "未规划出目标截图时间点"
-
-    def _run() -> tuple[list[tuple[int, bytes, str]], str]:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tpl = str(Path(tmpdir) / "video.%(ext)s")
-            cmd = [
-                yt_dlp, "--no-playlist", "-f", "best[height<=480]/bestvideo[height<=480]+bestaudio/best",
-                "--merge-output-format", "mp4", "--max-filesize", "50M", "-o", tpl, url,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-            if proc.returncode != 0:
-                return [], "yt-dlp 下载受限或失败"
-            files = [p for p in Path(tmpdir).iterdir() if p.is_file()]
-            if not files:
-                return [], "未找到下载后的视频文件"
-            frames = extract_frames_from_file(files[0], target_secs)
-            return frames, ("" if frames else "ffmpeg 截帧失败")
-
-    try:
-        return await asyncio.to_thread(_run)
-    except Exception as exc:
-        return [], f"关键帧提取异常：{type(exc).__name__}"
+    limits = VideoLimits.from_env()
+    if not 0 < duration_sec <= limits.duration:
+        return [], "片长未知或超过媒体处理上限，已保留时间依据。"
+    platform = "YouTube" if _parse_youtube_id(url) else "Bilibili"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "source"
+        async with httpx.AsyncClient() as client:
+            note = await download_source(client, url, platform, path, limits)
+        if note:
+            return [], note
+        steps = [{"start_sec": s, "end_sec": s + 1} for s in target_secs[:limits.max_steps]]
+        frames, _, note = await asyncio.to_thread(render_steps, path, steps, "frames", limits)
+        return frames, note
 
 
-async def analyze_instruction_video(client: httpx.AsyncClient, url: str, user_note: str,
-                                    categories: list[dict]) -> dict | None:
-    """#4 指令驱动视频工作流：先字幕/章节，再按需规划时间戳与真实关键帧截图。"""
-    from gemini_processor import AnalysisResult, analyze_video_steps, match_category, plan_video_keyframes
+_asr_lock = asyncio.Lock()
 
-    intent = classify_video_intent(user_note)
-    if intent != "visual_steps":
-        return None
-    asset = await fetch_video_asset(client, url)
-    transcript = asset.format_transcript()
-    max_frames = int(env("VIDEO_MAX_KEYFRAMES") or 8)
 
-    try:
-        planned = await plan_video_keyframes(asset.title or url, asset.duration_sec, transcript, user_note, max_frames=max_frames)
-        planned_steps = planned.get("steps") or []
-    except Exception as exc:
-        planned_steps = []
-        log.warning("视频关键帧时间点规划失败：%s", type(exc).__name__)
-
-    target_secs = [int(s["target_sec"]) for s in planned_steps if isinstance(s.get("target_sec"), (int, float))]
-    if not target_secs:
-        dur = max(20, asset.duration_sec or 120)
-        step = max(5, dur // max_frames)
-        target_secs = list(range(2, dur, step))[:max_frames]
-
-    frames, frame_note = await extract_link_keyframes(url, target_secs, asset.duration_sec)
-    status = asset.access_status
-    notes = [n for n in (asset.note, frame_note) if n]
-    if not frames and status == "PASS":
-        status = "PARTIAL"
-
-    if frames or transcript:
+async def _transcribe_local(path: Path) -> tuple[list[dict], str]:
+    if not env("VIDEO_ASR_MODEL"):
+        return [], ""
+    if _asr_lock.locked():
+        return [], "本机转写正在处理其他视频，可稍后重试。"
+    async with _asr_lock:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c",
+            "import json,sys; from pathlib import Path; from video_transcribe import transcribe; "
+            "print(json.dumps(transcribe(Path(sys.argv[1]))[:12000], ensure_ascii=True))", str(path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
         try:
-            vision = await analyze_video_steps(asset.title or url, url, transcript, user_note, frames, categories)
-            rule = match_category(categories, vision.get("category", ""))
-            result = AnalysisResult(
-                title=str(vision.get("title") or asset.title or "视频分步笔记")[:40],
-                category=rule["name"],
-                tags=list(vision.get("tags") or ["视频教程"]),
-                summary=str(vision.get("summary") or "已整理视频内容与时间轴。"),
-                key_points=[str(x) for x in (vision.get("key_points") or [])[:8]],
-                extracted_text=transcript[:12000],
-                entity_type="视频教程/访谈",
-            )
-            steps = vision.get("steps") or []
-            for step in steps:
-                s_sec = step.get("start_sec")
-                if s_sec is not None:
-                    step["timestamp_url"] = timestamp_link(url, s_sec)
-            return {
-                "asset": asset,
-                "result": result,
-                "status": status,
-                "note": "；".join(notes),
-                "steps": steps,
-                "frames": frames,
-            }
-        except Exception as exc:
-            notes.append(f"视频分步分析失败：{type(exc).__name__}")
-            if status == "PASS":
-                status = "PARTIAL"
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=90)
+            if proc.returncode == 0 and len(stdout) <= 4 * 1024 * 1024:
+                rows = json.loads(stdout)
+                if isinstance(rows, list) and rows:
+                    return rows, ""
+        except (TimeoutError, ValueError):
+            pass
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+    return [], "本机转写未在预算内取得可用结果。"
 
-    fallback_cat = match_category(categories, "")["name"]
-    result = AnalysisResult(
-        title=(asset.title or url)[:40],
-        category=fallback_cat,
-        tags=["视频教程", "待整理"],
-        summary="已保留视频元信息与可获取字幕，真实关键帧未完整提取。" if transcript else "视频信息受限，已留存原链接与元数据。",
-        key_points=[f"[{format_timestamp(s['start_sec'])}] {s['text']}" for s in asset.transcript_segments[:6]],
-        extracted_text=transcript[:12000],
-        entity_type="视频教程/访谈",
-    )
+
+def _package(asset, selection, categories, user_note, frames, clips, media_note):
+    from gemini_processor import AnalysisResult
+    from classification_rules import choose_category, pending_category
+
+    steps = selection.steps
+    matched = choose_category(categories, url=asset.url, title=asset.title,
+                              content=" ".join(s["title"] for s in steps), user_note=user_note)
+    category = matched or pending_category(categories)
+    for step in steps:
+        if asset.url:
+            step["timestamp_url"] = timestamp_link(asset.url, step["start_sec"])
+    reasons = [n for n in (asset.note, selection.note, media_note) if n]
+    status = ("PASS" if not selection.note and not media_note else "PARTIAL") if steps else (
+        "PARTIAL" if asset.title or asset.access_status != "FALLBACK" else "FALLBACK")
     return {
-        "asset": asset,
-        "result": result,
-        "status": "FALLBACK" if not transcript and not asset.title else status,
-        "note": "；".join(notes),
-        "steps": [],
-        "frames": frames,
+        "asset": asset, "result": AnalysisResult(
+            title=(asset.title or "视频动作归档")[:80], category=category["name"], tags=["视频教程"],
+            summary=(f"根据指令找到 {len(steps)} 个有时间依据的位置，提取 {len(frames)} 张截图、{len(clips)} 段短片。"
+                     if steps else "已保存来源和归档要求，等待可验证的时间定位。"),
+            key_points=[f"[{format_timestamp(s['start_sec'])}] {s['title']}" for s in steps],
+            extracted_text="\n".join(s["explanation"] for s in steps), entity_type="视频教程/访谈",
+        ), "status": status, "note": "；".join(dict.fromkeys(reasons)), "steps": steps, "frames": frames, "clips": clips,
     }
 
 
 def render_video_blocks_with_uploads(steps: list[dict], upload_ids: dict[int, str]) -> list[dict]:
     return build_video_step_blocks(steps, upload_ids)
+
+_ocr_lock = asyncio.Lock()
+
+
+async def _screen_evidence(path, asset, user_note, limits):
+    from video_ocr import read_screen_text
+    if _ocr_lock.locked():
+        return None, "画面文字识别正在处理其他视频，可稍后重试。"
+    async with _ocr_lock:
+        try:
+            rows = await asyncio.to_thread(read_screen_text, path, asset.duration_sec)
+        except (OSError, ValueError, RuntimeError):
+            rows = []
+    if rows:
+        found = select_steps(user_note, rows, asset.chapters, asset.duration_sec, limits.max_steps,
+                             caption_source="画面文字（OCR）", source_title=asset.title)
+        if found.steps:
+            return found, ""
+    return None, "本次画面文字识别未找到匹配的时间依据。"
+
+
+async def analyze_instruction_video(client: httpx.AsyncClient, url: str, user_note: str,
+                                    categories: list[dict]) -> dict | None:
+    if classify_video_intent(user_note) != "visual_steps":
+        return None
+    limits = VideoLimits.from_env()
+    asset = await fetch_video_asset(client, url)
+    mode = media_mode(user_note)
+    selection = select_steps(user_note, asset.transcript_segments, asset.chapters, asset.duration_sec, limits.max_steps, source_title=asset.title)
+    frames, clips, notes = [], [], []
+    can_download = bool(asset.canonical_id and 0 < asset.duration_sec <= limits.duration)
+    if mode == "timestamps":
+        return _package(asset, selection, categories, user_note, frames, clips, "")
+    ocr_enabled = env("VIDEO_OCR_ENABLED", "true").casefold() not in {"false", "0", "off"}
+    if not selection.steps and (SPAN.search(user_note) or (not ocr_enabled and not env("VIDEO_ASR_MODEL"))):
+        return _package(asset, selection, categories, user_note, frames, clips, "")
+    if not can_download:
+        return _package(asset, selection, categories, user_note, frames, clips, "片长未知或超过媒体处理上限，已保留来源。")
+    if selection.steps and mode == "frames" and asset.source_type == "YouTube":
+        targets = [s["start_sec"] for s in selection.steps]
+        frames, note = await extract_link_keyframes(asset.url, targets, asset.duration_sec)
+        by_sec = {sec: i for i, (sec, _, _) in enumerate(frames)}
+        for s in selection.steps:
+            if s["start_sec"] in by_sec:
+                s.update(frame_index=by_sec[s["start_sec"]], frame_sec=s["start_sec"])
+        return _package(asset, selection, categories, user_note, frames, clips, note)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "video"
+        budget = MediaBudget()
+        media_note = await download_source(client, asset.url, asset.source_type, path, limits, cid=asset.player_cid, budget=budget)
+        if media_note:
+            notes.append(media_note)
+        if not selection.steps and not media_note and ocr_enabled:
+            found, note = await _screen_evidence(path, asset, user_note, limits)
+            if found:
+                selection = found
+            elif note:
+                notes.append(note)
+        if not selection.steps and env("VIDEO_ASR_MODEL") and not media_note:
+            # The selected low-resolution stream is usually video-only (DASH).
+            audio = Path(tmpdir) / "audio"
+            audio_note = await download_source(client, asset.url, asset.source_type, audio, limits,
+                                               audio_only=True, cid=asset.player_cid, budget=budget)
+            rows, note = ([], audio_note) if audio_note else await _transcribe_local(audio)
+            if rows:
+                selection = select_steps(user_note, rows, asset.chapters, asset.duration_sec, limits.max_steps,
+                                         caption_source="本机语音转写", source_title=asset.title)
+            if note:
+                notes.append(note)
+        if selection.steps and not media_note:
+            frames, clips, note = await asyncio.to_thread(render_steps, path, selection.steps, mode, limits)
+            if note:
+                notes.append(note)
+    return _package(asset, selection, categories, user_note, frames, clips, "；".join(notes))
+
+
+async def analyze_local_instruction_video(video_bytes: bytes, filename: str, duration_sec: int | None,
+                                          user_note: str, categories: list[dict]) -> dict | None:
+    if classify_video_intent(user_note) != "visual_steps":
+        return None
+    asset = VideoAsset("Telegram", "", "", title=filename or "Telegram 视频", duration_sec=int(duration_sec or 0))
+    limits = VideoLimits.from_env()
+    selection = select_steps(user_note, [], [], asset.duration_sec, limits.max_steps)
+    frames, clips, notes = [], [], []
+    mode = media_mode(user_note)
+    if mode == "timestamps" and (selection.steps or not video_bytes):
+        return _package(asset, selection, categories, user_note, frames, clips, "")
+    if not video_bytes or len(video_bytes) > limits.media_bytes:
+        notes.append("视频数据超出本次处理条件，已保留原始附件信息。")
+    else:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "source"
+            path.write_bytes(video_bytes)
+            duration, asset.chapters = await asyncio.to_thread(inspect_local, path)
+            asset.duration_sec = duration or asset.duration_sec
+            selection = select_steps(user_note, [], asset.chapters, asset.duration_sec, limits.max_steps, source_title=asset.title)
+            if mode == "timestamps":
+                return _package(asset, selection, categories, user_note, frames, clips, "")
+            if not 0 < asset.duration_sec <= limits.duration:
+                return _package(asset, selection, categories, user_note, frames, clips, "片长未知或超过媒体处理上限。")
+            if not selection.steps:
+                found, note = await _screen_evidence(path, asset, user_note, limits)
+                if found:
+                    selection = found
+                elif note:
+                    notes.append(note)
+            if not selection.steps and env("VIDEO_ASR_MODEL"):
+                rows, note = await _transcribe_local(path)
+                selection = select_steps(user_note, rows, asset.chapters, asset.duration_sec, limits.max_steps,
+                                         caption_source="本机语音转写", source_title=asset.title)
+                if note:
+                    notes.append(note)
+            if selection.steps:
+                frames, clips, note = await asyncio.to_thread(render_steps, path, selection.steps, mode, limits)
+                if note:
+                    notes.append(note)
+    return _package(asset, selection, categories, user_note, frames, clips, "；".join(notes))

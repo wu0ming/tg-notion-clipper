@@ -11,7 +11,7 @@ import sys
 import httpx
 
 from config import env
-from category_config import load_yaml_rules, _plain, F_NAME, F_DESC, F_FOCUS, F_TAGS, F_ENABLED, F_ORDER
+from category_config import load_yaml_rules, _plain, F_NAME, F_DESC, F_FOCUS, F_TAGS, F_ENABLED, F_ORDER, F_KEYWORDS
 from notion_writer import resolve_data_source_id, _request
 
 
@@ -24,6 +24,8 @@ async def main() -> None:
         sys.exit("未配置 NOTION_DB_CONFIG，请先运行 python setup_notion.py")
     async with httpx.AsyncClient() as client:
         ds = await resolve_data_source_id(client, env("NOTION_DB_CONFIG"))
+        schema = await _request(client, "GET", f"/data_sources/{ds}")
+        keyword_type = schema.get("properties", {}).get(F_KEYWORDS, {}).get("type")
         pages, cursor = [], None
         while True:
             body = {"page_size": 100, **({"start_cursor": cursor} if cursor else {})}
@@ -40,6 +42,12 @@ async def main() -> None:
         for c in load_yaml_rules():
             if c["name"] in existing:
                 continue
+            keywords = c.get("match_keywords", [])
+            extra = {}
+            if keyword_type == "rich_text":
+                extra[F_KEYWORDS] = {"rich_text": rt("、".join(keywords))}
+            elif keyword_type == "multi_select":
+                extra[F_KEYWORDS] = {"multi_select": [{"name": word} for word in keywords]}
             await _request(client, "POST", "/pages", json={
                 "parent": {"type": "data_source_id", "data_source_id": ds},
                 "properties": {
@@ -47,6 +55,7 @@ async def main() -> None:
                     F_DESC: {"rich_text": rt(c["description"])},
                     F_FOCUS: {"rich_text": rt(c["extraction_focus"])},
                     F_TAGS: {"rich_text": rt(c["tagging_rule"])},
+                    **extra,
                     F_ENABLED: {"checkbox": True},
                     F_ORDER: {"number": next_order},
                 }})

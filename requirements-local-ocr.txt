@@ -1,0 +1,3 @@
+# Optional local caption recognizer. The wheel includes offline Chinese PP-OCRv4 models.
+-r requirements.txt
+rapidocr-onnxruntime==1.4.4
