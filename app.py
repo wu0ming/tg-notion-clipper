@@ -174,14 +174,21 @@ _url_locks: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str], asyncio.L
 _active_user_ctx: contextvars.ContextVar[UserContext | None] = contextvars.ContextVar("active_user_ctx", default=None)
 
 HELP_TEXT = (
-    "把链接、文字、图片、相册、语音、视频或 PDF 发给我，我会分类打标并归档到 Notion。\n"
-    "· 链接或附件可附上「批注：内容」和 #标签；多图相册支持 #合并 / #拆分 指令。\n"
-    "· 视频链接或视频附件可附要求，例如「只归档靠墙静蹲的片段，保留截图」。先转发、再回复那条视频也可以。\n"
-    "· 回复自己已归档的原消息并以「批注：」开头，可补充个人批注。\n"
-    "· 👀 处理中 · 👌 已归档 · 👍 已收录 · 🤔 降级留存 · 👎 写入失败\n"
-    "· /find 关键词 · /recent [数量] · /stats 统计用量 · /queue <任务编号>\n"
-    "· /categories 查看当前分类；/template 查看自定义剪藏模板；/reload 立即刷新分类与模板\n"
-    "· /clipkey 获取浏览器剪藏配对码；/id 查看你的 Telegram 数字 ID"
+    "📎 怎么剪藏\n"
+    "直接发或转发文字、链接、图片、相册、语音、视频或 PDF，我会分类打标并保存到 Notion。\n"
+    "· 可附「批注：内容」和 #标签；相册支持 #合并 / #拆分。\n"
+    "· 视频可附要求，例如「只归档靠墙静蹲的片段，保留截图」。也可转发后回复视频提出要求。\n"
+    "· 回复自己已归档的原消息，发「批注：内容」可补充笔记。链接无法识别时，会按原文和可用附件整理。\n\n"
+    "⏳ 查进度和恢复\n"
+    "归档完成后，原进度消息会更新并附上 Notion 链接。\n"
+    "· /queue <任务编号> 查看状态、尝试次数和已归档的链接。\n"
+    "· /retryclip <任务编号> 按失败回执提示，在原会话恢复任务，无需重新转发。\n"
+    "· 👀 已接收或处理中 · 👌 已归档 · 👍 已收录 · 🤔 降级留存 · 👎 归档未完成\n\n"
+    "🔎 查找和设置\n"
+    "· /find 关键词 搜索归档 · /recent [数量] 查看最近归档（默认 5 条）\n"
+    "· /stats 查看近 7 天归档和 AI 用量 · /retag <页面ID> 标签1 标签2 修改标签\n"
+    "· /categories 查看分类 · /template 查看模板 · /reload 修改 Notion 配置后，立即重新读取分类和模板\n"
+    "· /clipkey 在私聊获取浏览器剪藏配对码 · /id 查看 Telegram 数字 ID"
 )
 
 
