@@ -4,7 +4,7 @@
 
 **Turn Telegram messages and web clips into organized Notion notes.** Clipper is a self-hosted tool. Forward something on your phone or capture a page on your computer, and Gemini organizes it using the categories and tags you set.
 
-> Try the interactive demo to see how a request turns a fitness video into a list of movements. To save clips to Notion, run your own Clipper instance.
+> Try the interactive demo to see how a request turns a fitness video into a list of movements you can play directly from the archive. To save clips to Notion, run your own Clipper instance.
 
 ## Capture from Telegram or your browser
 
@@ -77,7 +77,9 @@ The script deploys the service and configures the Telegram webhook. Send a clip 
 ## Source limitations
 
 - **Webpages** behind logins or access restrictions may yield only part of the text. Clipper keeps the source, available content, and processing status where possible.
-- **Video** timestamps depend on access to the media and evidence such as subtitles, chapters, or a time range you provide. The [website demo](https://wu0ming.github.io/tg-notion-clipper/#demo) shows how a request extracts movements, timestamps, and source links from a publicly available fitness video.
+- **Video** timestamps depend on access to the media and evidence such as subtitles, chapters, or a time range you provide. The [website demo](https://wu0ming.github.io/tg-notion-clipper/#demo) shows how a request extracts movements, timestamps, source links, and playable clips from a publicly available fitness video.
+
+When you send a supported video link or file, ask for a playable short clip for each movement. Clipper embeds the clips in Notion when it can access the footage and verify the timestamps.
 
 ## Documentation and license
 
