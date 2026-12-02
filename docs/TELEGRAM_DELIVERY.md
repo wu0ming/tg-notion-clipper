@@ -32,6 +32,8 @@ Cloud Run 设置 `TELEGRAM_STATE_BUCKET`，使用同区私有标准 Cloud Storag
 bash infra/enable-telegram-queue.sh YOUR_PROJECT_ID us-central1 tg-notion-clipper
 ```
 
+如需先部署不承接生产流量的候选修订，可在服务名后补上队列名和标记，例如 `clipper-telegram issue22-queue`。
+
 脚本默认每秒派发不超过 2 个任务，同时最多执行 2 个。队列最多派发四次，退避 30 到 120 秒。工作请求最多运行 270 秒，Cloud Tasks 派发期限为 300 秒。Cloud Run 超时应至少为 300 秒，使用原有的按请求计费和缩到 0 即可。单条 Telegram 更新的编号与 bot 身份共同决定任务名，最终归档仍使用应用任务状态与 Notion 的 TelegramKey 核对重复投递。
 
 将脚本设置的 `TELEGRAM_DELIVERY_MODE`、`TASKS_PROJECT`、`TASKS_LOCATION`、`TASKS_QUEUE` 与 `TASKS_WORKER_URL` 也保存到部署用的环境文件，下次重发服务时会继续生效。Worker URL 可填 Cloud Run 的 HTTPS 服务根地址。应用用服务账号的默认凭据入队，以现有 `WEBHOOK_SECRET` 给任务正文签名。轮换这个密钥前先排空待处理任务，防止旧签名失效。
