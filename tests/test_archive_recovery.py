@@ -86,6 +86,59 @@ class TestArchiveRecovery(unittest.IsolatedAsyncioTestCase):
         self.send.assert_awaited_once()
         self.assertEqual(self.count_edits(), 0)
 
+    async def test_retained_labeled_image_resumes_by_editing_the_existing_status_once(self):
+        caption = "官网地址：example.org"
+        media_message = {**self.message, "text": "", "caption": caption,
+                         "caption_entities": [{"type": "url", "offset": 0, "length": len(caption)}],
+                         "photo": [{"file_id": "file", "width": 4, "height": 4}],
+                         "forward_origin": {"type": "hidden_user"}}
+        job = await ArchiveJob.load(self.key)
+        await job.save(status="failed", attempts=1, message=media_message, tenant=72, chat=71, status_message=79)
+        command = {"update_id": 120, "message": {**self.message, "message_id": 20, "text": f"/retryclip {self.key}"}}
+        with (patch.object(app, "download_media", AsyncMock(return_value=b"picture")),
+              patch.object(app, "save_to_notion", AsyncMock(return_value=("https://notion.so/sample", False))) as save):
+            self.assertTrue(await app._process_message(command))
+            self.assertTrue(await app._process_message({**self.update, "message": media_message}))
+            self.assertTrue(await app._process_message(command))
+        save.assert_awaited_once()
+        self.analyze.assert_awaited_once()
+        self.send.assert_not_awaited()
+        self.assertEqual(self.count_edits(), 1)
+        self.assertEqual(save.call_args.kwargs["original_url"], "https://example.org")
+        self.assertEqual(save.call_args.kwargs["forwarded_text"], caption)
+        self.assertEqual(self.analyze.call_args.kwargs["media_bytes"], b"picture")
+
+    async def test_malformed_link_keeps_caption_for_existing_model_without_fetch(self):
+        malformed = "https://example.org：443/path"
+        self.update["message"] = {**self.message, "text": "原始图文",
+                                  "entities": [{"type": "text_link", "url": malformed}],
+                                  "photo": [{"file_id": "file", "width": 4, "height": 4}]}
+        with (patch.object(app, "download_media", AsyncMock(side_effect=ValueError("unavailable"))),
+              patch.object(app, "smart_fetch", AsyncMock()) as fetch,
+              patch.object(app, "save_to_notion", AsyncMock(return_value=("https://notion.so/sample", False))) as save):
+            self.assertTrue(await self.deliver())
+        fetch.assert_not_awaited()
+        self.analyze.assert_awaited_once()
+        self.assertIn("原始图文", self.analyze.call_args.args[2])
+        self.assertIn(malformed, self.analyze.call_args.args[2])
+        self.assertNotIn("url", self.analyze.call_args.kwargs)
+        self.assertEqual(save.call_args.args[3], "PARTIAL")
+
+    async def test_queued_resume_keeps_existing_status_message(self):
+        job = await ArchiveJob.load(self.key)
+        await job.save(status="failed", attempts=1, message=self.message, tenant=72, chat=71, status_message=79)
+        command = {"update_id": 120, "message": {**self.message, "message_id": 20, "text": f"/retryclip {self.key}"}}
+        with (patch.object(app, "delivery_mode", return_value="cloud_tasks"),
+              patch.object(app, "enqueue", AsyncMock(return_value=True)) as enqueue,
+              patch.object(app, "save_to_notion", AsyncMock(return_value=("https://notion.so/sample", False))) as save):
+            self.assertTrue(await app._process_message(command))
+            self.assertTrue(await app._process_queued_archive(json.loads(enqueue.call_args.args[1])))
+            self.assertTrue(await app._process_message(command))
+        enqueue.assert_awaited_once()
+        save.assert_awaited_once()
+        self.send.assert_not_awaited()
+        self.assertEqual(self.count_edits(), 1)
+
     async def test_legacy_delivery_is_held_without_analysis_or_new_notice(self):
         with patch.dict(os.environ, {"TELEGRAM_STATE_CUTOVER": "121"}):
             self.assertTrue(await self.deliver())
