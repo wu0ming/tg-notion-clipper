@@ -61,11 +61,13 @@ class StateStore:
         return response.json()["generation"]
 
     @staticmethod
-    async def _request(method, url, *, allowed=(), **kwargs):
+    async def _request(method, url, *, allowed=(), headers=None, **kwargs):
         try:
             token = await asyncio.to_thread(_access_token)
             async with httpx.AsyncClient(timeout=8) as client:
-                response = await client.request(method, url, headers={"Authorization": f"Bearer {token}"}, **kwargs)
+                response = await client.request(
+                    method, url, headers={**(headers or {}), "Authorization": f"Bearer {token}"}, **kwargs
+                )
             if response.status_code not in allowed:
                 response.raise_for_status()
             return response

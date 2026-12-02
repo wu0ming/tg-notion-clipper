@@ -7,6 +7,8 @@ import json
 import logging
 import re
 import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
 from urllib.parse import urlsplit
 
@@ -14,11 +16,20 @@ import httpx
 from fastapi import HTTPException, Request
 
 from config import env, resolve_user_context
+from telegram_media import extract_media
+from telegram_source import explicit_note, forward_source
 
 log = logging.getLogger("clipper")
 WORKER_PATH = "/internal/tasks/telegram"
 # Metadata, file IDs and text only. Leave room for headers and the task envelope.
 MAX_TASK_BODY = 64 * 1024
+
+
+@dataclass(frozen=True)
+class QueueEntry:
+    key: str
+    member_id: int | None = None
+    dispatch_at: float = 0
 
 
 def delivery_mode() -> str:
@@ -48,6 +59,8 @@ def queue_target() -> tuple[str, str]:
 def validate_delivery() -> None:
     if delivery_mode() == "cloud_tasks":
         queue_target()
+        if env("K_SERVICE") and not env("TELEGRAM_STATE_BUCKET"):
+            raise ValueError("Cloud Tasks on Cloud Run requires TELEGRAM_STATE_BUCKET")
 
 
 _auth_lock = threading.Lock()
@@ -73,7 +86,7 @@ def _signature(body: bytes, secret: str) -> str:
     return hmac.digest(secret.encode(), b"clipper:telegram-task:v1\0" + body, "sha256").hex()
 
 
-async def enqueue(update_id: int, body: bytes) -> bool:
+async def enqueue(update_id: int, body: bytes, *, dispatch_at: float = 0) -> bool:
     parent, worker = queue_target()
     # Telegram may replay the webhook after create succeeds but the HTTP response is lost.
     bot_id = env("TELEGRAM_BOT_TOKEN").partition(":")[0]
@@ -87,6 +100,8 @@ async def enqueue(update_id: int, body: bytes) -> bool:
             "body": base64.b64encode(body).decode("ascii"),
         },
     }
+    if dispatch_at:
+        task["scheduleTime"] = datetime.fromtimestamp(dispatch_at, timezone.utc).isoformat()
     token = await asyncio.to_thread(_access_token)
     async with httpx.AsyncClient(timeout=8) as client:
         response = await client.post(f"https://cloudtasks.googleapis.com/v2/{parent}/tasks",
@@ -98,14 +113,18 @@ async def enqueue(update_id: int, body: bytes) -> bool:
 
 
 def _should_queue(update: dict) -> bool:
-    # Keep interactive commands prompt and retain the album coordinator's arrival window.
+    # Keep commands and explicit notes on replies interactive.
     message = update.get("message") or update.get("edited_message") or {}
-    if not message or message.get("media_group_id"):
-        return False
     user_id = (message.get("from") or {}).get("id")
     if type(user_id) is not int or resolve_user_context(user_id) is None:
         return False
-    return not str(message.get("text") or "").lstrip().startswith("/")
+    if type(message.get("message_id")) is not int or type((message.get("chat") or {}).get("id")) is not int:
+        return False
+    text = (message.get("text") or message.get("caption") or "").strip()
+    if not forward_source(message):
+        if text.startswith("/") or (message.get("reply_to_message") and message.get("text") and explicit_note(text) is not None):
+            return False
+    return bool(text or extract_media(message))
 
 
 async def _process(update: dict, processor) -> dict:
@@ -114,22 +133,34 @@ async def _process(update: dict, processor) -> dict:
     return {"ok": True}
 
 
-async def accept_update(update: dict, processor, *, register=None) -> dict:
+async def accept_update(update: dict, processor, *, register=None, acknowledge=None) -> dict:
     if not isinstance(update, dict):
         raise HTTPException(422, "Invalid Telegram update")
     if delivery_mode() == "cloud_tasks" and _should_queue(update):
         if type(update.get("update_id")) is not int:
             raise HTTPException(422, "Missing Telegram update ID")
-        body = json.dumps(update, ensure_ascii=False, separators=(",", ":")).encode()
-        if len(body) <= MAX_TASK_BODY:
-            try:
-                if register is not None and not await register(update):
+        try:
+            if register is not None:
+                entry = await register(update)
+                if entry is None:
                     return {"ok": True, "queued": False}
+                body = json.dumps({"archive_job": entry.key, "album_member": entry.member_id}).encode()
+                created = await enqueue(update["update_id"], body, dispatch_at=entry.dispatch_at)
+            else:
+                body = json.dumps(update, ensure_ascii=False, separators=(",", ":")).encode()
+                if len(body) > MAX_TASK_BODY:
+                    raise ValueError("Task payload too large")
                 created = await enqueue(update["update_id"], body)
+        except Exception as exc:
+            log.warning("Telegram queue temporarily unavailable: %s", type(exc).__name__)
+            raise HTTPException(503, "Queue unavailable; retry delivery") from None
+        if register is not None and acknowledge is not None:
+            try:
+                await acknowledge(entry.key)
             except Exception as exc:
-                log.warning("Telegram queue temporarily unavailable: %s", type(exc).__name__)
-                raise HTTPException(503, "Queue unavailable; retry delivery") from None
-            return {"ok": True, "queued": True, "created": created}
+                # The worker can still create the status message if no send intent was recorded.
+                log.warning("Queued Telegram progress not confirmed: %s", type(exc).__name__)
+        return {"ok": True, "queued": True, "created": created}
     return await _process(update, processor)
 
 

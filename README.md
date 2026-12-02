@@ -67,8 +67,8 @@
 - **来源隔离与个人批注强调**（[`telegram_source.py`](telegram_source.py) & [`notion_writer.py`](notion_writer.py)）
   - 通过 Telegram `forward_origin` / `forward_*` 严格识别转发与本人直发：转发他人消息隔离显示在「Telegram 转发原文」与「Telegram 转发来源」，绝不混充个人批注。
   - **本人直发消息**：无论是否带 `批注：` 前缀，链接/媒体的附带说明都会自动识别为个人批注，以顶部黄色高亮 `📝 个人批注` Callout 强调展示，并在 Notion 渠道字段与 Telegram 回执中显式标注。回复自己已归档的原消息发送 `批注：...` 仍支持增量追加。
-- **Notion 自定义「剪藏模板」（所见即所得 + 5 分钟缓存）**（[`template_config.py`](template_config.py)）
-  - 在父页面（「信息归档」）下创建「剪藏模板」（或「检查模板」）页面后，可自由拖拽调整块顺序、修改标题、更换 Callout 颜色/图标、增删模块或添加固定待办/分割线；服务端按 5 分钟 TTL 缓存（发 `/reload` 立即刷新，`/template` 查看状态），空变量与空壳折叠块自动隐藏。
+- **Notion 自定义「剪藏模板」（所见即所得，支持手动刷新）**（[`template_config.py`](template_config.py)）
+  - 在父页面（「信息归档」）下创建「剪藏模板」（或「检查模板」）页面后，可自由拖拽调整块顺序、修改标题、更换 Callout 颜色/图标、增删模块或添加固定待办/分割线；服务端首次使用加载（发 `/reload` 刷新，`/template` 查看状态），空变量与空壳折叠块自动隐藏。
 - **无状态 Serverless 持久化设计**（[`app.py`](app.py) & [`clip_store.py`](clip_store.py)）
   - Cloud Run 缩容到零或冷启动会清空临时 `/tmp` SQLite 缓存，但归档页以 Notion 数据库为准：`/find`、`/recent`、`/retag`、Telegram 内联按钮（`🔍 精读升级` / `🏷️ 改标签` / `📝 追加批注` / `🔄 重抓`）和晚到相册补充均支持直接从 Notion 实时查询与恢复。
 - **Google Secret Manager 5 槽位安全同步**（[`deploy.ps1`](deploy.ps1) & [`config.py`](config.py)）
@@ -221,7 +221,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy.ps1
 3. 支持两类占位符（内容为空时对应区块与空壳 Toggle 自动隐藏）：
    - **行内变量**：`{{user_note}}`、`{{summary}}`、`{{url}}`（单独成段时自动转为 Bookmark 卡片）、`{{original_url}}`、`{{category}}`、`{{tags}}`、`{{source}}`、`{{origin}}`、`{{channel_meta}}`、`{{status}}`、`{{status_notice}}`、`{{fetch_note}}`、`{{date}}`、`{{created}}`、`{{entity_type}}`、`{{project_key}}`、`{{accompanying_text}}`。
    - **整块展开变量**：`{{key_points}}`、`{{entity_sections}}`、`{{video_steps}}`、`{{forwarded_section}}`、`{{forward_source}}`、`{{raw_content}}`、`{{extracted_text}}`、`{{reference_links}}`、`{{media_metadata}}`、`{{attachments}}`。
-4. 修改后最多 **5 分钟**自动生效，或在 Telegram 私聊 Bot 发送 `/reload` 立即刷新（发 `/template` 可查看当前模板与链接）。
+4. 修改后在 Telegram 私聊 Bot 发送 `/reload` 刷新（发 `/template` 可查看当前模板与链接）。
 
 #### F. 浏览器剪藏、统一 `/ingest` 与本地辅助工具
 

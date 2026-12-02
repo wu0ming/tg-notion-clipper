@@ -15,6 +15,7 @@ import hashlib
 import logging
 import re
 import time
+from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
@@ -1024,3 +1025,37 @@ async def query_notion_clips(query: str = "", *, limit: int = 5, inbox: bool = F
         payload["sorts"] = [{"timestamp": "created_time", "direction": "descending"}]
     found = await _request(client, "POST", f"/data_sources/{ds_id}/query", token=token, json=payload)
     return [_extract_page_summary(page) for page in (found.get("results") or [])]
+
+
+
+async def notion_archive_stats(*, days: int, scope: dict) -> dict:
+    """Count current Notion pages created in the rolling window, including the inbox."""
+    cutoff = datetime.fromtimestamp(time.time() - days * 86400, timezone.utc).isoformat()
+    databases = dict.fromkeys(filter(None, (_destination(False, scope), _destination(True, scope))))
+    if not databases:
+        raise ValueError("No archive database configured")
+    client = _get_client()
+    token = _scope_token(scope)
+    statuses, tiers = Counter(), Counter()
+    seen_pages = set()
+    for db in databases:
+        source = await resolve_data_source_id(client, db, token=token)
+        query = {
+            "page_size": 100,
+            "filter": {"timestamp": "created_time", "created_time": {"on_or_after": cutoff}},
+        }
+        while True:
+            data = await _request(client, "POST", f"/data_sources/{source}/query", token=token, json=query)
+            for page in data["results"]:
+                if page.get("object") != "page" or page.get("archived") or page.get("in_trash") or page["id"] in seen_pages:
+                    continue
+                seen_pages.add(page["id"])
+                props = page.get("properties") or {}
+                status = props.get("Status") or {}
+                tier = (props.get("FetchTier") or {}).get("select") or {}
+                statuses[(status.get("select") or status.get("status") or {}).get("name") or "未标注"] += 1
+                tiers[tier.get("name") or "未标注"] += 1
+            if not data.get("has_more"):
+                break
+            query["start_cursor"] = data["next_cursor"]
+    return {"recent_clips": len(seen_pages), "by_status": dict(statuses), "by_tier": dict(tiers)}

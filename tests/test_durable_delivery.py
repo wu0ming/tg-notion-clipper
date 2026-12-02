@@ -24,7 +24,7 @@ CONFIG = {
     "TASKS_LOCATION": "us-central1", "TASKS_QUEUE": "clipper-telegram", "TASKS_WORKER_URL": "https://test.run.app",
     "TELEGRAM_BOT_TOKEN": "1:test", "WEBHOOK_SECRET": "test-secret", "ALLOWED_USER_ID": "17", "USER_CONFIGS": "",
 }
-UPDATE = {"update_id": 159, "message": {"from": {"id": 17}, "chat": {"id": 17}, "text": "剪藏"}}
+UPDATE = {"update_id": 159, "message": {"message_id": 21, "from": {"id": 17}, "chat": {"id": 17}, "text": "剪藏"}}
 
 
 class TestCloudDelivery(unittest.IsolatedAsyncioTestCase):
@@ -81,9 +81,10 @@ class TestCloudDelivery(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, status)
         self.assertEqual(processor.await_count, 2)
 
-    async def test_interactive_and_album_updates_keep_existing_inline_path(self):
+    async def test_commands_notes_and_unauthorized_updates_keep_inline_path(self):
         proc = AsyncMock(return_value=True)
-        for msg in ({"text": "/find abc"}, {"media_group_id": "album"}, {"from": {"id": 12345}}):
+        for msg in ({"text": "/find abc"}, {"text": "批注：测试", "reply_to_message": {"message_id": 20}},
+                    {"from": {"id": 12345}}):
             with patch.object(delivery, "enqueue", AsyncMock()) as enqueue:
                 await delivery.accept_update({"update_id": 12, "message": {**UPDATE["message"], **msg}}, proc)
                 enqueue.assert_not_awaited()
@@ -110,6 +111,50 @@ class TestCloudDelivery(unittest.IsolatedAsyncioTestCase):
     async def test_misconfigured_queue_rejected_before_serving(self):
         with patch.dict(os.environ, {"TASKS_WORKER_URL": "http://example.com/internal"}), self.assertRaises(ValueError):
             delivery.validate_delivery()
+
+    async def test_album_is_persisted_before_ack_and_replayed_once_across_worker_calls(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "CLIPPER_DB_PATH": str(Path(tmp) / "album.db"), "TELEGRAM_STATE_BUCKET": "",
+            "TELEGRAM_STATE_CUTOVER": "", "NOTION_DB_ARCHIVE": "sample", "NOTION_TOKEN": "fake",
+        }):
+            clock = [100.0]
+            send = AsyncMock(return_value=10)
+            api = AsyncMock(return_value={"ok": True})
+            archive = AsyncMock(return_value=("归档成功：https://notion.so/page", "👌"))
+            dispatches = []
+
+            async def enqueue(update_id, body, *, dispatch_at):
+                dispatches.append((json.loads(body), dispatch_at))
+                if update_id == 21:
+                    raise OSError("queue unavailable")
+                return True
+
+            async def accept(mid, uid):
+                update = {"update_id": uid, "message": {
+                    **UPDATE["message"], "message_id": mid, "media_group_id": "photo-group",
+                }}
+                return await delivery.accept_update(update, AsyncMock(return_value=False),
+                                                    register=app._register_queued_archive,
+                                                    acknowledge=app._acknowledge_queued_archive)
+
+            with (patch.object(app, "now", side_effect=lambda: clock[0]), patch.object(app, "reply", send),
+                  patch.object(app, "tg_call", api), patch.object(app, "_archive_album", archive),
+                  patch.object(delivery, "enqueue", side_effect=enqueue)):
+                with self.assertRaises(HTTPException):
+                    await accept(2, 21)
+                send.assert_not_awaited()
+                await accept(2, 22)
+                clock[0] += 1
+                await accept(1, 23)
+                send.assert_awaited_once()
+                clock[0] = dispatches[-1][1] + 1
+                self.assertTrue(await app._process_queued_archive(dispatches[-2][0]))
+                archive.assert_not_awaited()
+                self.assertTrue(await app._process_queued_archive(dispatches[-1][0]))
+                self.assertTrue(await app._process_queued_archive(dispatches[-1][0]))
+            archive.assert_awaited_once()
+            self.assertEqual([m["message_id"] for m in archive.await_args.args[0]], [1, 2])
+            self.assertEqual([call.args[0] for call in api.await_args_list].count("editMessageText"), 1)
 
     async def test_album_leader_failure_retries_all_members(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {

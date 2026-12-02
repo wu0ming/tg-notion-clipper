@@ -290,11 +290,18 @@ def _estimate_cost_usd(model: str, prompt_tokens: int, output_tokens: int, think
     return round(cost, 6)
 
 
-def _record_usage_to_store(*, tenant_id: int, request_key: str, model: str, route_tier: str,
+async def _record_usage_to_store(*, tenant_id: int, request_key: str, model: str, route_tier: str,
                            service_tier: str, url_context: bool, prompt_tokens: int, output_tokens: int,
                            thinking_tokens: int, cached_tokens: int, estimated_cost_usd: float,
                            duration_ms: int, error: str | None) -> None:
     try:
+        if env("TELEGRAM_STATE_BUCKET"):
+            from cloud_usage import record_cloud_usage
+            await record_cloud_usage(
+                tenant_id, prompt_tokens=prompt_tokens, output_tokens=output_tokens,
+                thinking_tokens=thinking_tokens, cached_tokens=cached_tokens, cost_usd=estimated_cost_usd,
+            )
+            return
         from clip_store import get_store, store_available
         if not store_available():
             return
@@ -304,8 +311,8 @@ def _record_usage_to_store(*, tenant_id: int, request_key: str, model: str, rout
             output_tokens=output_tokens, thinking_tokens=thinking_tokens, cached_tokens=cached_tokens,
             estimated_cost_usd=estimated_cost_usd, duration_ms=duration_ms, error=error,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("Gemini usage persistence failed: %s", type(exc).__name__)
 
 
 def _tier_str(val) -> str:
@@ -342,7 +349,7 @@ async def _call_model(client, model: str, contents, config: types.GenerateConten
             "output_tokens": o_tok, "thinking_tokens": t_tok, "cached_tokens": c_tok,
             "estimated_cost_usd": cost, "duration_ms": dur, "error": error,
         }))
-        _record_usage_to_store(
+        await _record_usage_to_store(
             tenant_id=tenant_id, request_key=request_key, model=model, route_tier=route_tier,
             service_tier=tier, url_context=url_ctx, prompt_tokens=p_tok or 0, output_tokens=o_tok or 0,
             thinking_tokens=t_tok or 0, cached_tokens=c_tok or 0, estimated_cost_usd=cost,

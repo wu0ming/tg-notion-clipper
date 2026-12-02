@@ -248,7 +248,7 @@ def main(with_inbox: bool = False, user_id: str = "", parent_page: str = "", upg
             tpl_id, created = create_template_page(client, parent, "剪藏模板")
             write_env("NOTION_PAGE_TEMPLATE", tpl_id)
             print(f"{'已创建' if created else '已关联'}「剪藏模板」页面 → NOTION_PAGE_TEMPLATE={tpl_id}")
-    print("完成。在 Notion 修改「分类配置」或「剪藏模板」页面后，5 分钟内生效（发 /reload 立即生效）。")
+    print("完成。在 Notion 修改「分类配置」或「剪藏模板」页面后，发 /reload 刷新。")
 
 
 if __name__ == "__main__":
