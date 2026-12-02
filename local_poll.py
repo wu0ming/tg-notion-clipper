@@ -16,19 +16,28 @@ import httpx
 from config import env, missing_keys
 from app import process_update
 from clip_store import ClipStore, get_store
+from telegram_archive import ArchiveJob, task_key
 
 
 async def run_local_worker(store: ClipStore, queue: str, wakeup: asyncio.Event, processor=process_update) -> None:
     """Concurrent processing allows updates belonging to one album to meet."""
 
     async def dispatch(job: dict) -> None:
+        retry_at = 0
         try:
-            completed = await asyncio.wait_for(processor(json.loads(job["payload_json"])), timeout=270)
+            update = json.loads(job["payload_json"])
+            completed = await asyncio.wait_for(processor(update), timeout=270)
             if not completed:
+                message = update.get("message") or update.get("edited_message") or {}
+                chat = (message.get("chat") or {}).get("id")
+                if chat is not None:
+                    ident = f"album:{message['media_group_id']}" if message.get("media_group_id") else update["update_id"]
+                    state = (await ArchiveJob.load(task_key(job["tenant_id"], chat, ident))).data
+                    retry_at = max(state.get("next_run", 0), state.get("notify_until", 0))
                 raise RuntimeError("Archive incomplete")
             store.complete_job(job["job_id"], attempt=job["attempts"])
         except Exception as exc:
-            status = store.fail_job(job["job_id"], type(exc).__name__, attempt=job["attempts"])
+            status = store.fail_job(job["job_id"], type(exc).__name__, attempt=job["attempts"], retry_at=retry_at)
             print(f"Telegram job {job['job_id']} ({status}, attempt {job['attempts']})")
         finally:
             wakeup.set()

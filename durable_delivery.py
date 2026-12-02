@@ -114,7 +114,7 @@ async def _process(update: dict, processor) -> dict:
     return {"ok": True}
 
 
-async def accept_update(update: dict, processor) -> dict:
+async def accept_update(update: dict, processor, *, register=None) -> dict:
     if not isinstance(update, dict):
         raise HTTPException(422, "Invalid Telegram update")
     if delivery_mode() == "cloud_tasks" and _should_queue(update):
@@ -123,6 +123,8 @@ async def accept_update(update: dict, processor) -> dict:
         body = json.dumps(update, ensure_ascii=False, separators=(",", ":")).encode()
         if len(body) <= MAX_TASK_BODY:
             try:
+                if register is not None and not await register(update):
+                    return {"ok": True, "queued": False}
                 created = await enqueue(update["update_id"], body)
             except Exception as exc:
                 log.warning("Telegram queue temporarily unavailable: %s", type(exc).__name__)
