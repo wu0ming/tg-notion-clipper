@@ -469,14 +469,17 @@ async def _archive_message(text: str, entities: list | None, message: dict,
         return await _archive_requested_video(instruction, message, user_ctx)
     forward = forward_source(message)
     raw_url, accompanying = extract_url(text, entities)
+    url = ""
+    if raw_url:
+        try:
+            url = normalize_url(raw_url)
+        except ValueError:
+            return await _archive_clip(text, message, media, forward, None, text,
+                                       user_ctx=user_ctx, force_refetch=force_refetch, invalid_url=raw_url)
     if not raw_url or media:
         return await _archive_clip(text, message, media, forward, raw_url, accompanying,
                                    user_ctx=user_ctx, force_refetch=force_refetch)
 
-    try:
-        url = normalize_url(raw_url)
-    except ValueError:
-        url = ""
     has_new_material = bool(message.get("message_id") and (forward or accompanying))
     dedup = not has_new_material and not force_refetch
     if not url or not dedup:
@@ -495,7 +498,8 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
                         raw_url: str | None, accompanying: str, *, url: str = "",
                         deduplicate_by_url: bool = True,
                         user_ctx: UserContext | None = None,
-                        force_refetch: bool = False) -> tuple[str, str]:
+                        force_refetch: bool = False,
+                        invalid_url: str = "") -> tuple[str, str]:
     scope = _ctx_scope(user_ctx)
     tenant_id = user_ctx.user_id if user_ctx is not None else 0
     cat_kwargs = {"config_db": user_ctx.config_db, "notion_token": user_ctx.notion_token} if user_ctx is not None else {}
@@ -519,7 +523,7 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
     analyze = True
     fetched_model_content = None
     reference_links = ()
-    project_key = extract_project_key(url or raw_url or "", text, source)
+    project_key = "" if invalid_url else extract_project_key(url or raw_url or "", text, source)
     explicit_split = bool(re.search(r"#独立\b|单独保存", tag_text))
 
     over_budget, budget_msg = _budget_status(user_ctx)
@@ -580,6 +584,18 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
                 status = "FALLBACK"
         if status == "FALLBACK":
             tier, analyze = "Tier4-Fallback", False
+
+    if invalid_url:
+        # This is source evidence for the normal content model, not a URL to fetch.
+        if invalid_url not in text:
+            content = "\n\n".join(filter(None, (content, f"【未验证链接，仅作原文参考】\n{invalid_url}")))
+        note = "；".join(filter(None, (note, "链接格式无法识别，已保留原始内容")))
+        if status == "PASS":
+            status = "PARTIAL"
+        if media and not media_bytes and (text.strip() or content):
+            status, analyze = "PARTIAL", True
+            if not forward and text.strip():
+                content = "\n\n".join(filter(None, (text, content)))
 
     # PDF 优先文本层；视频分类只取有限预览图。
     model_media_parts: list[tuple[bytes, str]] | None = None
@@ -1281,11 +1297,16 @@ async def _run_archive(job: ArchiveJob, message: dict, ctx: UserContext, work, *
                                                    has_url="http" in (message.get("text") or message.get("caption") or "")):
                     payload["reply_markup"] = keyboard
         edited = await tg_call("editMessageText", payload)
+        if edited:
+            log.info("archive status message edited task=%s", job.key)
         if not edited and notify_attempts + 1 < MAX_ATTEMPTS:
             return "", "👎"
     # Successful archives only need a small replay tombstone.
     if terminal == "done":
-        job.data = {"status_message": status_message, "member_ids": [m["message_id"] for m in members or []]}
+        job.data = {
+            "status_message": status_message, "member_ids": [m["message_id"] for m in members or []],
+            **{field: job.data[field] for field in ("tenant", "chat", "resume_id") if field in job.data},
+        }
     await job.save(status=terminal, notify_until=0)
     return receipt, reaction if terminal == "done" else "🤔"
 
@@ -1335,14 +1356,12 @@ async def _process_message(update: dict) -> bool:
             return True
         resume_id = update.get("update_id", message_id)
         same_command = job.data.get("resume_id") == resume_id
-        if same_command and job.data.get("status") == "failed":
+        if same_command and job.data.get("status") in {"done", "failed"}:
             return True
         if not same_command and (job.data.get("status") != "failed" or any(
             step.get("started") for step in job.data.get("steps", {}).values()
         )):
             await reply(chat_id, "该任务当前无法安全重试。", message_id)
-            return True
-        if job.data.get("status") == "done":
             return True
         original = job.data["message"]
         if not same_command:
