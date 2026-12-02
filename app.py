@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import traceback
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from weakref import WeakValueDictionary
@@ -94,6 +95,28 @@ def _setup_logging() -> None:
 
 _setup_logging()
 log = logging.getLogger("clipper")
+
+
+def _safe_failure(exc: BaseException) -> str:
+    """Keep stack locations while treating arbitrary exception text as private input."""
+    parts = []
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        message = str(exc)
+        # Some Python exceptions embed the offending input, which can be a secret
+        # or private clip. Keep only known fixed diagnostics; never log the value.
+        if re.match(r"^invalid literal for int\(\) with base \d+: ", message):
+            message = message.split(":", 1)[0] + ": [redacted]"
+        elif message in {"Telegram 未返回可下载的附件路径", "Telegram 返回了一个空附件"}:
+            pass
+        else:
+            message = "[redacted]"
+        frames = traceback.extract_tb(exc.__traceback__)
+        locations = " > ".join(f"{os.path.basename(f.filename)}:{f.lineno}:{f.name}" for f in frames)
+        parts.append(f"{type(exc).__name__}: {message}; stack={locations or '[unavailable]'}")
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return " | caused by: ".join(parts)
 
 _tg_client: httpx.AsyncClient | None = None
 _tg_loop: asyncio.AbstractEventLoop | None = None
@@ -1226,7 +1249,7 @@ async def _process_message(update: dict) -> bool:
                 async with _slots():
                     receipt, reaction = await _archive_album(members, user_ctx=user_ctx)
             except Exception as exc:
-                log.error("相册归档失败：%s", type(exc).__name__)
+                log.error("相册归档失败：%s", _safe_failure(exc))
                 receipt, reaction = f"❌ 相册写入失败（{type(exc).__name__}）。请稍后重试。", "👎"
             for m_item in members:
                 await set_reaction(chat_id, m_item.get("message_id"), reaction)
@@ -1266,7 +1289,7 @@ async def _process_message(update: dict) -> bool:
             finally:
                 _active_user_ctx.reset(ctx_token)
     except Exception as exc:
-        log.error("归档失败：%s", type(exc).__name__)
+        log.error("归档失败：%s", _safe_failure(exc))
         receipt, reaction = f"❌ 写入失败（{type(exc).__name__}）。请稍后重新发送原消息。", "👎"
     await set_reaction(chat_id, message_id, reaction)
     keyboard = None
