@@ -67,8 +67,8 @@ Install Tampermonkey and obtain the [userscript](browser/tg-notion-clipper.user.
 - **Source separation and prominent personal notes** ([`telegram_source.py`](telegram_source.py) and [`notion_writer.py`](notion_writer.py))
   - Telegram `forward_origin` / `forward_*` metadata distinguishes forwarded messages from direct messages. Forwarded text and its source are kept in separate sections, not treated as personal notes.
   - Captions accompanying links or media sent directly by the user are recognized as personal notes even without the `批注：` prefix. They appear as a prominent yellow callout (`📝 个人批注`) and are identified in Notion channel metadata and Telegram receipts. Reply to your archived original message with `批注：...` to append a note.
-- **Custom Notion clipping templates (WYSIWYG, five-minute cache)** ([`template_config.py`](template_config.py))
-  - Create a page named `剪藏模板` or `检查模板` under the archive parent page (`信息归档`). Drag blocks to reorder them, edit headings, customize callout colors/icons and add or remove modules, fixed tasks or dividers. The cache has a five-minute TTL; use `/reload` to refresh immediately and `/template` to view the current template. Empty variables and empty toggle blocks are hidden automatically.
+- **Custom Notion clipping templates (WYSIWYG, manually refreshed cache)** ([`template_config.py`](template_config.py))
+  - Create a page named `剪藏模板` or `检查模板` under the archive parent page (`信息归档`). Drag blocks to reorder them, edit headings, customize callout colors/icons and add or remove modules, fixed tasks or dividers. The template loads on first use. Use `/reload` to refresh and `/template` to view the current template. Empty variables and empty toggle blocks are hidden automatically.
 - **Stateless serverless persistence** ([`app.py`](app.py) and [`clip_store.py`](clip_store.py))
   - Scaling to zero or a Cloud Run cold start can clear the temporary `/tmp` SQLite cache. Notion is the archive source of truth: `/find`, `/recent`, `/retag`, inline buttons (deep read, retag, append note, refetch) and late album updates can query and recover from Notion.
 - **Five-slot Google Secret Manager synchronization** ([`deploy.ps1`](deploy.ps1) and [`config.py`](config.py))
@@ -230,7 +230,7 @@ Set `CLASSIFICATION_MODE=local` or use `#仅归档` for rule-based classificatio
 3. Two kinds of placeholders are supported. Empty blocks and empty toggles are automatically hidden:
    - **Inline variables:** `{{user_note}}`, `{{summary}}`, `{{url}}` (becomes a bookmark when it occupies its own paragraph), `{{original_url}}`, `{{category}}`, `{{tags}}`, `{{source}}`, `{{origin}}`, `{{channel_meta}}`, `{{status}}`, `{{status_notice}}`, `{{fetch_note}}`, `{{date}}`, `{{created}}`, `{{entity_type}}`, `{{project_key}}`, `{{accompanying_text}}`.
    - **Block-expansion variables:** `{{key_points}}`, `{{entity_sections}}`, `{{video_steps}}`, `{{forwarded_section}}`, `{{forward_source}}`, `{{raw_content}}`, `{{extracted_text}}`, `{{reference_links}}`, `{{media_metadata}}`, `{{attachments}}`.
-4. Changes take effect within **five minutes**, or immediately after sending `/reload` to the bot privately. Use `/template` to inspect the current template and its link.
+4. Send `/reload` to the bot privately after editing the template. Use `/template` to inspect the current template and its link.
 
 #### F. Browser clipping, unified ingest and local tools
 

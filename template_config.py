@@ -1,14 +1,14 @@
 """
-Description: Notion 自定义「剪藏模板」页面加载、5 分钟缓存与所见即所得 Block 渲染引擎
+Description: Notion 自定义「剪藏模板」页面加载、手动刷新缓存与所见即所得 Block 渲染引擎
 Changelog:
-- v3.1 (2026-11): 新增：自动发现「信息归档」下的「剪藏模板 / 检查模板」页面并缓存 5 分钟，支持 /reload 立即刷新与自由增删改 Notion 块
+- v3.1 (2026-11): 新增：自动发现「信息归档」下的「剪藏模板 / 检查模板」页面并缓存，支持 /reload 立即刷新与自由增删改 Notion 块
 """
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 import logging
 import re
-import time
 from typing import Any
 
 import httpx
@@ -17,7 +17,6 @@ from category_config import configuration_scope
 from config import env
 from utils import chunk_text, rich_text, truncate
 
-CACHE_TTL = 300
 TEMPLATE_PAGE_NAMES = ("剪藏模板", "检查模板")
 TEMPLATE_HELP_PREFIXES = ("使用说明", "模板说明", "[说明]")
 VAR_RE = re.compile(r"\{\{([a-z_][a-z0-9_]*)\}\}")
@@ -201,14 +200,11 @@ def _match_template_title(title: str) -> int:
 
 
 async def _find_child_template_page(client: httpx.AsyncClient, parent_id: str, *, token: str = "") -> str:
-    from notion_writer import NotionError, _clean_id, _request
+    from notion_writer import _clean_id, _request
     pid = _clean_id(parent_id)
     if not pid:
         return ""
-    try:
-        data = await _request(client, "GET", f"/blocks/{pid}/children", token=token, params={"page_size": 100})
-    except (NotionError, httpx.HTTPError):
-        return ""
+    data = await _request(client, "GET", f"/blocks/{pid}/children", token=token, params={"page_size": 100})
     candidates: list[tuple[int, str]] = []
     for block in data.get("results") or []:
         if block.get("type") == "child_page":
@@ -228,6 +224,7 @@ async def _resolve_template_page_id(client: httpx.AsyncClient, *, template_page:
         return explicit
 
     parent_candidates: list[str] = []
+    errors = []
     target_db = _clean_id(archive_db or env("NOTION_DB_ARCHIVE"))
     if target_db:
         try:
@@ -235,8 +232,8 @@ async def _resolve_template_page_id(client: httpx.AsyncClient, *, template_page:
             db_parent = db.get("parent") or {}
             if db_parent.get("type") == "page_id" and db_parent.get("page_id"):
                 parent_candidates.append(_clean_id(db_parent["page_id"]))
-        except (NotionError, httpx.HTTPError):
-            pass
+        except (NotionError, httpx.HTTPError) as exc:
+            errors.append(exc)
 
     if not notion_token and (env_parent := env("NOTION_PARENT_PAGE_ID")):
         cleaned = _clean_id(env_parent)
@@ -244,8 +241,13 @@ async def _resolve_template_page_id(client: httpx.AsyncClient, *, template_page:
             parent_candidates.append(cleaned)
 
     for pid in parent_candidates:
-        if found := await _find_child_template_page(client, pid, token=notion_token):
-            return found
+        try:
+            if found := await _find_child_template_page(client, pid, token=notion_token):
+                return found
+        except (NotionError, httpx.HTTPError) as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[0]
     return ""
 
 
@@ -271,43 +273,35 @@ async def _fetch_block_tree(client: httpx.AsyncClient, block_id: str, *, token: 
 
 async def get_template(force: bool = False, *, template_page: str | None = None,
                        archive_db: str = "", notion_token: str = "") -> tuple[list[dict] | None, str, str]:
-    """返回 (模板 Block 列表或 None, 来源说明, 模板页面 ID)。支持按租户/数据库隔离 5 分钟缓存。"""
+    """返回模板块、来源和页面 ID。首次使用加载，/reload 强制刷新。"""
     from notion_writer import _clean_id, _get_client
     explicit_page = _clean_id(template_page or "") if template_page is not None else _clean_id(env("NOTION_PAGE_TEMPLATE"))
     scope_db = _clean_id(archive_db or env("NOTION_DB_ARCHIVE"))
     cache_key = configuration_scope(f"{explicit_page}:{scope_db}", notion_token)
-    state = _template_states.setdefault(
-        cache_key, {"blocks": None, "loaded_at": 0.0, "source": "系统默认模板", "page_id": ""}
-    )
-    if not force and state["loaded_at"] and time.time() - state["loaded_at"] < CACHE_TTL:
-        return state["blocks"], state["source"], state["page_id"]
-
-    client = _get_client()
-    try:
-        page_id = state["page_id"] if (not force and state["page_id"]) else ""
-        if not page_id:
+    state = _template_states.setdefault(cache_key, {"value": None})
+    async with state.setdefault("lock", asyncio.Lock()):
+        previous = state["value"]
+        if not force and previous is not None:
+            return previous
+        try:
+            client = _get_client()
             page_id = await _resolve_template_page_id(
                 client, template_page=explicit_page, archive_db=scope_db, notion_token=notion_token
             )
-        if not page_id:
-            state.update(blocks=None, loaded_at=time.time(), source="系统默认模板（未检测到剪藏模板页）", page_id="")
-            return None, state["source"], ""
-        blocks = await _fetch_block_tree(client, page_id, token=notion_token)
-        if blocks:
-            state.update(
-                blocks=blocks, loaded_at=time.time(),
-                source=f"Notion 剪藏模板（{len(blocks)} 个顶层区块）", page_id=page_id,
-            )
-            return blocks, state["source"], page_id
-        state.update(blocks=None, loaded_at=time.time(), source="系统默认模板（模板页为空）", page_id=page_id)
-        return None, state["source"], page_id
-    except Exception as exc:
-        log.warning("读取 Notion 剪藏模板失败：%s", type(exc).__name__)
-        if state["blocks"] is not None:
-            state["loaded_at"] = time.time()
-            return state["blocks"], "Notion 剪藏模板（缓存，最近一次读取失败）", state["page_id"]
-        state.update(blocks=None, loaded_at=time.time(), source="系统默认模板（读取失败回退）", page_id="")
-        return None, state["source"], ""
+            if not page_id:
+                value = (None, "系统默认模板（未检测到剪藏模板页）", "")
+            elif blocks := await _fetch_block_tree(client, page_id, token=notion_token):
+                value = (blocks, f"Notion 剪藏模板（{len(blocks)} 个顶层区块）", page_id)
+            else:
+                value = (None, "系统默认模板（模板页为空）", page_id)
+        except Exception as exc:
+            log.warning("读取 Notion 剪藏模板失败：%s", type(exc).__name__)
+            if previous is not None:
+                blocks, source, page_id = previous
+                return blocks, f"{source} · 刷新失败，沿用上次配置", page_id
+            value = (None, "系统默认模板（读取失败回退）", "")
+        state["value"] = value
+        return value
 
 
 def render_template_blocks(
@@ -417,7 +411,7 @@ def default_template_seed_blocks() -> list[dict]:
     help_lines = [
         "1. 在本页自由调整区块顺序、更改标题、更换 Callout 颜色/图标、删除不想要的模块，或添加固定待办/分割线。",
         "2. 花括号 {{变量名}} 会自动替换为实际剪藏内容；当对应内容为空时，所在行/折叠块会自动隐藏。",
-        "3. 修改后最多 5 分钟自动生效，或在 Telegram 私聊 Bot 发送 /reload 立即生效。",
+        "3. 修改后在 Telegram 私聊 Bot 发送 /reload 刷新。",
         "4. 常用行内变量：{{user_note}}（个人批注）、{{summary}}（AI 摘要）、{{url}}、{{category}}、{{tags}}、{{source}}、{{origin}}、{{channel_meta}}、{{status_notice}}、{{date}}。",
         "5. 常用整块展开变量：{{key_points}}、{{entity_sections}}、{{video_steps}}、{{forwarded_section}}、{{forward_source}}、{{raw_content}}、{{extracted_text}}、{{reference_links}}、{{media_metadata}}、{{attachments}}。",
     ]

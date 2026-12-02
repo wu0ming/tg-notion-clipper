@@ -23,6 +23,7 @@ import traceback
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import fields
+from datetime import datetime, timezone
 from weakref import WeakValueDictionary
 
 import httpx
@@ -41,7 +42,8 @@ from browser_clipper import BrowserClip, MAX_CLIP_BYTES, archive_browser_clip, a
 from category_config import get_categories
 from classification_rules import choose_category, local_archive_requested, pending_category
 from clip_store import get_store, store_available
-from durable_delivery import accept_update, mount_worker, validate_delivery
+from cloud_usage import cloud_usage_since
+from durable_delivery import QueueEntry, accept_update, delivery_mode, enqueue, mount_worker, validate_delivery
 from config import UserContext, env, resolve_user_context
 from gemini_processor import AnalysisResult, analyze_content, plan_album_units_llm, recover_web
 from notion_writer import (
@@ -54,6 +56,7 @@ from notion_writer import (
     find_existing,
     find_existing_page,
     get_page_summary,
+    notion_archive_stats,
     query_notion_clips,
     save_to_notion,
     update_page_tags,
@@ -176,7 +179,7 @@ HELP_TEXT = (
     "· 视频链接或视频附件可附要求，例如「只归档靠墙静蹲的片段，保留截图」。先转发、再回复那条视频也可以。\n"
     "· 回复自己已归档的原消息并以「批注：」开头，可补充个人批注。\n"
     "· 👀 处理中 · 👌 已归档 · 👍 已收录 · 🤔 降级留存 · 👎 写入失败\n"
-    "· /find 关键词 · /recent [数量] · /stats 统计用量\n"
+    "· /find 关键词 · /recent [数量] · /stats 统计用量 · /queue <任务编号>\n"
     "· /categories 查看当前分类；/template 查看自定义剪藏模板；/reload 立即刷新分类与模板\n"
     "· /clipkey 获取浏览器剪藏配对码；/id 查看你的 Telegram 数字 ID"
 )
@@ -301,14 +304,23 @@ def _duplicate_receipt(url: str) -> tuple[str, str]:
     return f"♻️ 该链接已归档过，跳过重复写入：\n{url}", "👍"
 
 
-def _budget_status(ctx: UserContext | None) -> tuple[bool, str]:
+async def _budget_status(ctx: UserContext | None) -> tuple[bool, str]:
     """检查租户月度预算（80% 提醒，100% 按策略降级或停止付费）。"""
     if ctx is None or ctx.monthly_budget_usd <= 0:
         return False, ""
-    store = _maybe_store()
-    if not store:
+    if env("TELEGRAM_STATE_BUCKET"):
+        month = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        try:
+            spent = (await cloud_usage_since(ctx.user_id, month.timestamp()))["cost_usd"]
+        except Exception as exc:
+            log.warning("Gemini budget lookup failed: %s", type(exc).__name__)
+            return True, "暂时无法核对本月模型用量，已暂停付费分析。"
+    elif os.environ.get("K_SERVICE"):
+        return True, "尚未配置持久模型用量存储，已暂停付费分析。"
+    elif store := _maybe_store():
+        spent = store.monthly_spend(ctx.user_id)
+    else:
         return False, ""
-    spent = store.monthly_spend(ctx.user_id)
     ratio = spent / ctx.monthly_budget_usd
     if ratio >= 1.0:
         return True, f"本月额度已达上限（${spent:.4f} / ${ctx.monthly_budget_usd:.2f}）"
@@ -347,6 +359,42 @@ def _record_clip_index(ctx: UserContext | None, *, page_url: str, canonical_url:
         )
     except Exception:
         return ""
+
+
+async def _cloud_stats_message(ctx: UserContext) -> str:
+    async def archives():
+        return await asyncio.wait_for(notion_archive_stats(days=7, scope=ctx.notion_scope()), timeout=12)
+
+    async def usage():
+        if not env("TELEGRAM_STATE_BUCKET"):
+            return None
+        return await asyncio.wait_for(cloud_usage_since(ctx.user_id, now() - 7 * 86400), timeout=10)
+
+    archives_result, usage_result = await asyncio.gather(archives(), usage(), return_exceptions=True)
+    lines = ["📊 近 7 天剪藏统计"]
+    if isinstance(archives_result, Exception):
+        log.warning("Notion stats read failed: %s", type(archives_result).__name__)
+        lines.append("· Notion 归档：读取失败，请稍后重试")
+    else:
+        lines.extend([
+            f"· Notion 归档：{archives_result['recent_clips']} 页（含收件箱）",
+            f"· 状态：{archives_result['by_status'] or '无'}",
+            f"· 抓取层级：{archives_result['by_tier'] or '无'}",
+        ])
+    if isinstance(usage_result, Exception):
+        log.warning("Gemini stats read failed: %s", type(usage_result).__name__)
+        lines.append("· Gemini 用量：持久存储读取失败，请稍后重试")
+    elif usage_result is None:
+        lines.append("· Gemini 用量：尚未配置持久记录")
+    elif usage_result["calls"] == 0:
+        lines.append("· Gemini 用量：近 7 天暂无持久记录")
+    else:
+        u = usage_result
+        lines.extend([
+            f"· Gemini 调用：{u['calls']} 次 | 输入 {u['prompt_tokens']} / 输出 {u['output_tokens']} / 思考 {u['thinking_tokens']} / 缓存 {u['cached_tokens']}",
+            f"· 模型费用估算：${u['cost_usd']:.6f}",
+        ])
+    return "\n".join(lines)
 
 
 async def _find_cross_source_page(url: str, project_key: str, scope: dict | None) -> dict | None:
@@ -522,7 +570,7 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
     project_key = extract_project_key(url or raw_url or "", text, source)
     explicit_split = bool(re.search(r"#独立\b|单独保存", tag_text))
 
-    over_budget, budget_msg = _budget_status(user_ctx)
+    over_budget, budget_msg = await _budget_status(user_ctx)
     use_local = over_budget or local_archive_requested(user_tags)
 
     if media:
@@ -765,7 +813,7 @@ async def _archive_album(members: list[dict], *, user_ctx: UserContext | None = 
             except Exception as exc:
                 download_errors[m.message_id] = f"{m.media.file_name} 下载失败（{type(exc).__name__}）"
 
-    over_budget, _ = _budget_status(user_ctx)
+    over_budget, _ = await _budget_status(user_ctx)
     requested_tags = [tag for member in parsed_members if not member.forward
                       for tag in re.findall(r"(?<!\w)#([\w]+)", member.text)]
     album_local = over_budget or local_archive_requested(requested_tags)
@@ -998,7 +1046,7 @@ async def _append_late_album_member(album_key: str, message: dict, *, user_ctx: 
                 "user_hashtags": [],
             }
             own_tags = re.findall(r"(?<!\w)#([\w]+)", user_note)
-            if _budget_status(user_ctx)[0] or local_archive_requested(own_tags):
+            if (await _budget_status(user_ctx))[0] or local_archive_requested(own_tags):
                 a_kwargs["local_only"] = True
             if user_ctx is not None:
                 a_kwargs.update(tenant_id=tenant_id, request_key=f"tg-late:{tenant_id}:{msg_id}", **cat_kwargs)
@@ -1117,7 +1165,7 @@ async def _handle_callback_query(cb: dict) -> bool:
         result_text = f"修改标签请发送：/retag {clip['page_id']} 标签1 标签2"
         if chat_id:
             await reply(chat_id, result_text, msg.get("message_id"))
-    elif action == "deep" and (_budget_status(ctx)[0] or local_archive_requested()):
+    elif action == "deep" and ((await _budget_status(ctx))[0] or local_archive_requested()):
         result_text = "当前使用本地归档模式或本月模型额度已用完，已保留原归档。"
         if chat_id:
             await reply(chat_id, result_text, msg.get("message_id"))
@@ -1184,24 +1232,135 @@ async def _register_archive(job, message, tenant, *, members=None, update=None):
     cutoff = int(env("TELEGRAM_STATE_CUTOVER") or 0)
     old_delivery = bool(cutoff and (message.get("edit_date") or message.get("date") or 0) < cutoff)
     await job.save(status="held" if old_delivery else "pending", tenant=tenant, chat=message["chat"]["id"],
-                   message=message, update=update, members=members, attempts=0,
+                   message=message, update=update, members=members, attempts=0, registered_at=now(),
                    error="Pre-cutover delivery; prior AI usage unknown" if old_delivery else "")
     if old_delivery:
         log.info("archive held task=%s reason=pre-cutover", job.key)
     return not old_delivery
 
 
-async def _register_queued_archive(update):
-    if not _durable_archive_enabled():
-        return True
+async def _register_queued_archive(update: dict) -> QueueEntry | None:
     message = update.get("message") or update["edited_message"]
-    if not isinstance(message.get("message_id"), int):
+    tenant, chat_id, member_id = message["from"]["id"], message["chat"]["id"], message["message_id"]
+    group = message.get("media_group_id")
+    text = message.get("text") or message.get("caption") or ""
+    entities = message.get("entities") or message.get("caption_entities") or []
+    if group and not requested_video(text, entities, message, extract_media(message)):
+        key = task_key(tenant, chat_id, f"album:{group}")
+        job = await ArchiveJob.load(key)
+        if job.data.get("status") in {"done", "failed", "held"}:
+            known = job.data.get("member_ids") or [m["message_id"] for m in job.data.get("members") or []]
+            if member_id in known or job.data["status"] == "held":
+                return None
+        if not job.data or job.data.get("status") == "collecting":
+            if job.data and any(m["message_id"] == member_id for m in job.data["members"]):
+                return QueueEntry(key, member_id, job.data["dispatch_at"])
+            arrival = now()
+            first = job.data.get("registered_at", arrival)
+            dispatch_at = max(arrival + 2, min(
+                first + float(env("ALBUM_MAX_WAIT_SECONDS") or 8),
+                arrival + float(env("ALBUM_SILENCE_SECONDS") or 2),
+            ))
+            members = sorted([*(job.data.get("members") or []), message], key=lambda m: m["message_id"])
+            cutoff = int(env("TELEGRAM_STATE_CUTOVER") or 0)
+            held = cutoff and (message.get("edit_date") or message.get("date") or 0) < cutoff
+            await job.save(status="held" if held else "collecting", tenant=tenant, chat=chat_id,
+                           message=members[0], members=members, registered_at=first, attempts=0,
+                           dispatch_at=dispatch_at, leader_member=member_id)
+            return None if held else QueueEntry(key, member_id, dispatch_at)
+
+        if any(m["message_id"] == member_id for m in job.data.get("members") or []):
+            if not job.data.get("leader_member"):  # Existing album from an inline revision.
+                return None
+            return QueueEntry(key, member_id)
+        parent_album = key
+        key = task_key(tenant, chat_id, f"late:{member_id}")
+    else:
+        parent_album = None
+        key = task_key(tenant, chat_id, update["update_id"])
+
+    job = await ArchiveJob.load(key)
+    if job.data.get("status") in {"done", "failed", "held"}:
+        return None
+    if not job.data and not await _register_archive(job, message, tenant, update=update):
+        return None
+    dispatch_at = job.data.get("dispatch_at")
+    if dispatch_at is None:
+        dispatch_at = now() + (ARCHIVE_TIMEOUT + 30 if parent_album else 2)
+        await job.save(parent_album=parent_album, dispatch_at=dispatch_at)
+    return QueueEntry(key, dispatch_at=dispatch_at)
+
+
+async def _acknowledge_queued_archive(key: str) -> None:
+    job = await ArchiveJob.load(key)
+    if job.data.get("status") not in {"pending", "collecting"} or "status_message" in job.data:
+        return
+    await job.save(status_message=None, feedback_until=now() + 12)
+    message_id = job.data["message"]["message_id"]
+    chat_id = job.data["chat"]
+    status_message, _ = await asyncio.gather(
+        reply(chat_id, f"⏳ 正在处理，任务已加入队列。\n任务编号：{key}", message_id),
+        set_reaction(chat_id, message_id, "👀"),
+    )
+    if status_message:
+        # An album member can arrive while the Telegram request is in flight.
+        for _ in range(4):
+            job = await ArchiveJob.load(key)
+            try:
+                await job.save(status_message=status_message, feedback_until=0)
+                return
+            except StateUnavailable:
+                continue
+    # If Telegram's response is ambiguous, the worker keeps the reaction and avoids a duplicate message.
+
+
+async def _queued_archive_work(job: ArchiveJob, ctx: UserContext):
+    message = job.data["message"]
+    if job.data.get("members"):
+        return await _archive_album(job.data["members"], user_ctx=ctx)
+    if key := job.data.get("parent_album"):
+        parent = await ArchiveJob.load(key)
+        if parent.data.get("status") in {"failed", "held"}:
+            raise ValueError("Original album did not finish")
+        if parent.data.get("status") != "done":
+            raise StateUnavailable("Original album not yet finished")
+        album_key = album_coordinator.album_key(ctx.user_id, job.data["chat"], str(message["media_group_id"]))
+        result = await _append_late_album_member(album_key, message, user_ctx=ctx)
+        if result is None:
+            raise RuntimeError("Could not locate album page")
+        return result
+    return await _archive_original(message, ctx)
+
+
+async def _process_queued_archive(body: dict) -> bool:
+    key = body.get("archive_job")
+    if key is None:
+        # Accept Cloud Tasks created by a prior revision.
+        return await process_update(body)
+    job = await ArchiveJob.load(key)
+    status = job.data.get("status")
+    if status in {"done", "failed", "held"}:
         return True
-    tenant = message["from"]["id"]
-    job = await ArchiveJob.load(task_key(tenant, message["chat"]["id"], update["update_id"]))
-    if job.data:
-        return job.data.get("status") not in {"done", "failed", "held"}
-    return await _register_archive(job, message, tenant, update=update)
+    if not job.data:
+        return False
+    if job.data.get("leader_member") and body.get("album_member") != job.data["leader_member"]:
+        return True
+    if job.data.get("feedback_until", 0) > now():
+        return False
+    if status == "collecting" and job.data["dispatch_at"] > now():
+        return False
+    ctx = resolve_user_context(job.data["tenant"])
+    if ctx is None:
+        await job.save(status="held", error="Tenant configuration unavailable")
+        return True
+    if key := job.data.get("parent_album"):
+        parent = await ArchiveJob.load(key)
+        if parent.data.get("status") not in {"done", "failed", "held"}:
+            return False
+    _, reaction = await _run_archive(
+        job, job.data["message"], ctx, lambda: _queued_archive_work(job, ctx), members=job.data.get("members"),
+    )
+    return reaction != "👎"
 
 
 async def _run_archive(job: ArchiveJob, message: dict, ctx: UserContext, work, *, members=None, update=None):
@@ -1285,7 +1444,9 @@ async def _run_archive(job: ArchiveJob, message: dict, ctx: UserContext, work, *
             return "", "👎"
     # Successful archives only need a small replay tombstone.
     if terminal == "done":
-        job.data = {"status_message": status_message, "member_ids": [m["message_id"] for m in members or []]}
+        job.data = {"status_message": status_message, "member_ids": [m["message_id"] for m in members or []],
+                    "tenant": ctx.user_id, "chat": chat_id, "attempts": attempts,
+                    "page_url": _extract_receipt_notion_url(receipt)}
     await job.save(status=terminal, notify_until=0)
     return receipt, reaction if terminal == "done" else "🤔"
 
@@ -1323,6 +1484,25 @@ async def _process_message(update: dict) -> bool:
     if cmd in ("/start", "/help"):
         await reply(chat_id, HELP_TEXT, message_id)
         return True
+    if cmd == "/queue":
+        args = text.split()
+        key = args[1] if len(args) == 2 else ""
+        if not re.fullmatch(r"[a-f0-9]{32}", key) or not _durable_archive_enabled():
+            await reply(chat_id, "用法：/queue <任务编号>（见队列回执）", message_id)
+            return True
+        job = await ArchiveJob.load(key)
+        data = job.data
+        if data.get("tenant") != user_id or data.get("chat") != chat_id:
+            await reply(chat_id, "未找到此会话的任务。", message_id)
+            return True
+        label = {"collecting": "正在收集相册", "pending": "已加入队列", "running": "处理中",
+                 "retry": "等待重试", "notify": "正在发送结果", "held": "待核对",
+                 "failed": "失败，已保留", "done": "已完成"}.get(data["status"], "待核对")
+        detail = f"任务 {key}\n状态：{label} | 已尝试 {data.get('attempts', 0)} 次"
+        if page_url := data.get("page_url"):
+            detail += f"\n{page_url}"
+        await reply(chat_id, detail, message_id)
+        return True
     if cmd == "/retryclip" and _durable_archive_enabled():
         args = text.strip().split()
         key = args[1] if len(args) == 2 else ""
@@ -1337,7 +1517,10 @@ async def _process_message(update: dict) -> bool:
         same_command = job.data.get("resume_id") == resume_id
         if same_command and job.data.get("status") == "failed":
             return True
-        if not same_command and (job.data.get("status") != "failed" or any(
+        stale = (job.data.get("status") in {"collecting", "pending", "running", "retry"}
+                 and job.data.get("registered_at", now()) + 900 < now()
+                 and max(job.data.get("lease_until", 0), job.data.get("next_run", 0)) <= now())
+        if not same_command and (not (job.data.get("status") == "failed" or stale) or any(
             step.get("started") for step in job.data.get("steps", {}).values()
         )):
             await reply(chat_id, "该任务当前无法安全重试。", message_id)
@@ -1347,11 +1530,15 @@ async def _process_message(update: dict) -> bool:
         original = job.data["message"]
         if not same_command:
             await job.save(status="pending", attempts=0, resume_id=resume_id)
-        if members := job.data.get("members"):
-            _, reaction = await _run_archive(job, original, user_ctx, lambda: _archive_album(members, user_ctx=user_ctx),
-                                             members=members)
-        else:
-            _, reaction = await _run_archive(job, original, user_ctx, lambda: _archive_original(original, user_ctx))
+        if delivery_mode() == "cloud_tasks":
+            body = json.dumps({"archive_job": key, "album_member": job.data.get("leader_member")}).encode()
+            await enqueue(resume_id, body)
+            if not same_command:
+                await reply(chat_id, f"⏳ 任务已重新加入队列。\n任务编号：{key}", message_id)
+            return True
+        _, reaction = await _run_archive(
+            job, original, user_ctx, lambda: _queued_archive_work(job, user_ctx), members=job.data.get("members"),
+        )
         return reaction != "👎"
     if cmd == "/clipkey":
         if message["chat"].get("type") != "private":
@@ -1372,6 +1559,12 @@ async def _process_message(update: dict) -> bool:
                 archive_db=user_ctx.archive_db, notion_token=user_ctx.notion_token,
             )
             lines.append(f"\n📋 剪藏模板：{tpl_src}" + (f"（https://www.notion.so/{tpl_pid}）" if tpl_pid else ""))
+            if user_ctx.inbox_db and user_ctx.inbox_db != user_ctx.archive_db:
+                _, inbox_src, _ = await get_template(
+                    force=True, template_page=user_ctx.template_page,
+                    archive_db=user_ctx.inbox_db, notion_token=user_ctx.notion_token,
+                )
+                lines.append(f"· 收件箱模板：{inbox_src}")
         await reply(chat_id, "\n".join(lines), message_id)
         return True
     if cmd == "/template":
@@ -1383,7 +1576,7 @@ async def _process_message(update: dict) -> bool:
         if tpl_pid:
             lines.append(f"页面：https://www.notion.so/{tpl_pid}")
         if blocks:
-            lines.append("可直接在 Notion 增删改区块或调整顺序（5 分钟缓存，发 /reload 立即生效）。")
+            lines.append("可直接在 Notion 增删改区块或调整顺序，修改后发 /reload 刷新。")
         else:
             lines.append("可在「信息归档」下创建名为「剪藏模板」的子页面（或运行 python setup_notion.py --upgrade --with-template）。")
         await reply(chat_id, "\n".join(lines), message_id)
@@ -1432,11 +1625,14 @@ async def _process_message(update: dict) -> bool:
         await reply(chat_id, "\n".join(lines), message_id)
         return True
     if cmd == "/stats":
+        if os.environ.get("K_SERVICE") or env("TELEGRAM_STATE_BUCKET"):
+            await reply(chat_id, await _cloud_stats_message(user_ctx), message_id)
+            return True
         st = get_store().stats(tenant_id=user_ctx.user_id, days=7)
         u = st["usage"]
         lines = [
             f"📊 近 {st['days']} 天归档统计（累计索引 {st['total_clips']} 条）",
-            f"· 本周归档：{st['recent_clips']} 条 | 状态：{st['by_status'] or '无'}",
+            f"· 近 7 天归档：{st['recent_clips']} 条 | 状态：{st['by_status'] or '无'}",
             f"· 抓取层级：{st['by_tier'] or '无'}",
             f"· Gemini 调用：{u.get('calls', 0)} 次 | 输入 {u.get('prompt_tokens', 0)} / 输出 {u.get('output_tokens', 0)} / 思考 {u.get('thinking_tokens', 0)} / 缓存 {u.get('cached_tokens', 0)}",
             f"· 估算模型费用：${u.get('cost_usd', 0.0):.4f}",
@@ -1610,7 +1806,7 @@ async def process_update(update: dict) -> bool:
         await _finish_update(update_id, completed)
 
 
-mount_worker(app, process_update)
+mount_worker(app, _process_queued_archive)
 
 
 def configured_channels() -> list[str]:
@@ -1681,7 +1877,8 @@ async def telegram_webhook(request: Request,
     if not secret or not hmac.compare_digest(x_telegram_bot_api_secret_token or "", secret):
         raise HTTPException(status_code=403, detail="Invalid secret token")
     update = await request.json()
-    return await accept_update(update, process_update, register=_register_queued_archive)
+    return await accept_update(update, process_update, register=_register_queued_archive,
+                               acknowledge=_acknowledge_queued_archive)
 
 
 @app.post("/clip")

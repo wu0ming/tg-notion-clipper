@@ -1,5 +1,5 @@
 """
-Description: 分类配置加载。优先读 Notion「分类配置」表（你在 Notion 里直接增删改行即可生效），5 分钟缓存；
+Description: 分类配置加载。优先读 Notion「分类配置」表，首次使用加载，/reload 主动刷新；
   读取失败时沿用上一次从 Notion 成功读到的分类；未配置或从未读到时才用 rules.yaml 兜底
   配置表字段：分类名 / 描述 / 提取重点 / 标签池 / 建议标签（可选） / 启用 / 排序
 Changelog:
@@ -10,7 +10,6 @@ import asyncio
 import hashlib
 import logging
 import re
-import time
 from pathlib import Path
 
 import yaml
@@ -18,7 +17,6 @@ import yaml
 from config import env, BASE_DIR
 from utils import clean_tags
 
-CACHE_TTL = 300
 RULES_PATH = BASE_DIR / "rules.yaml"
 F_NAME, F_DESC, F_FOCUS, F_TAGS, F_ENABLED, F_ORDER = "分类名", "描述", "提取重点", "标签池", "启用", "排序"
 F_SUGGESTED_TAGS = "建议标签"
@@ -177,49 +175,39 @@ async def _fetch_from_notion(config_db: str = "", notion_token: str = "") -> lis
 
 async def get_categories(force: bool = False, *, config_db: str | None = None,
                          notion_token: str = "") -> tuple[list[dict], str]:
-    """返回 (启用的分类列表, 来源说明)。支持多用户按 config_db 隔离缓存与 rules.yaml 热加载。"""
+    """返回启用分类和实际来源。读取失败时保留同一配置范围的上次有效结果。"""
     target_db = env("NOTION_DB_CONFIG") if config_db is None else config_db
     key = configuration_scope(target_db, notion_token)
     registry = _state if config_db is None and not notion_token else _states
-    state = registry.setdefault(key, {"cats": None, "loaded_at": 0.0, "source": "", "mtime": 0.0})
-    # Independent tenants can refresh concurrently. Readers of the same configuration
-    # reuse the result of the first in-flight read after taking this lock.
+    state = registry.setdefault(key, {"cats": None, "source": ""})
     async with state.setdefault("lock", asyncio.Lock()):
-        yaml_mtime = _yaml_mtime()
-        if not target_db:
-            if not force and state["cats"] and state.get("mtime") == yaml_mtime:
-                return state["cats"], state["source"]
+        if not force and state["cats"] is not None:
+            return state["cats"], state["source"]
+
+        if target_db:
             try:
-                cats = load_yaml_rules()
-            except (OSError, ValueError, yaml.YAMLError):
-                if not state["cats"]:
-                    raise
-                state.update(source="rules.yaml（配置有误，使用上次有效版本）", mtime=yaml_mtime)
-                return state["cats"], state["source"]
-            state.update(cats=cats, loaded_at=time.time(), source="rules.yaml", mtime=yaml_mtime)
-            return cats, "rules.yaml"
-        if not force and state["cats"] and time.time() - state["loaded_at"] < CACHE_TTL:
-            return state["cats"], state["source"]
-        try:
-            cats = await _fetch_from_notion() if config_db is None and not notion_token else await _fetch_from_notion(target_db, notion_token)
-            if cats:
-                state.update(cats=cats, loaded_at=time.time(), source="Notion 分类配置表")
-                return cats, state["source"]
-            log.warning("分类配置表里没有启用的分类，沿用旧配置")
-        except Exception as exc:
-            log.warning("读取分类配置表失败：%s", type(exc).__name__)
-        if state["cats"] and state["source"].startswith("Notion"):
-            state.update(loaded_at=time.time(), source="Notion 分类配置表（缓存，最近一次读取失败）")
-            return state["cats"], state["source"]
+                if config_db is None and not notion_token:
+                    cats = await _fetch_from_notion()
+                else:
+                    cats = await _fetch_from_notion(target_db, notion_token)
+                if cats:
+                    state.update(cats=cats, source="Notion 分类配置表")
+                    return cats, state["source"]
+                log.warning("分类配置表里没有启用的分类，沿用旧配置")
+            except Exception as exc:
+                log.warning("读取分类配置表失败：%s", type(exc).__name__)
+            if state["cats"] is not None:
+                return state["cats"], "分类刷新失败（使用上次有效配置）"
+
         try:
             cats = load_yaml_rules()
         except (OSError, ValueError, yaml.YAMLError):
-            if not state["cats"]:
+            if state["cats"] is None:
                 raise
-            state.update(loaded_at=time.time(), source="rules.yaml（配置有误，使用上次有效版本）")
-            return state["cats"], state["source"]
-        state.update(cats=cats, loaded_at=time.time(), source="rules.yaml（配置表暂不可用）", mtime=yaml_mtime)
-        return cats, state["source"]
+            return state["cats"], "rules.yaml 配置有误（使用上次有效配置）"
+        source = "rules.yaml（Notion 分类表暂不可用）" if target_db else "rules.yaml"
+        state.update(cats=cats, source=source)
+        return cats, source
 
 
 if __name__ == "__main__":
