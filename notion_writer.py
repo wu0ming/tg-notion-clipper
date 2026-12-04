@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import httpx
+from telegram_archive import StateUnavailable, checkpoint, current_job
 
 from config import env
 from template_config import (
@@ -54,9 +55,13 @@ _MEDIA_FIELDS = ("chat_id", "message_id", "file_id", "file_unique_id", "mime_typ
 
 
 class NotionError(RuntimeError):
-    def __init__(self, message: str, code: int | None = None) -> None:
+    def __init__(self, message: str, code: int | None = None, *, network: bool = False,
+                 retry_after: float | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.retry_after = retry_after
+        self.retryable = network or code in (408, 429) or (code is not None and 500 <= code < 600)
+        self.uncertain = False
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -113,30 +118,41 @@ async def _request(client: httpx.AsyncClient, method: str, path: str, *, confirm
                    token: str = "", **kwargs) -> dict:
     """查询可重试。创建页面结果不明时查重确认，避免再次提交时创建副本。"""
     last = None
-    for attempt in range(4):
+    attempts = 1 if current_job.get() is not None else 4
+    for attempt in range(attempts):
         wait = 2 ** attempt
         uncertain = False
         try:
             await _pace_request(client)
             resp = await client.request(method, f"{NOTION_API}{path}", headers=_headers(token), timeout=30.0, **kwargs)
         except httpx.TransportError as exc:
-            last = NotionError(f"Notion 网络错误：{type(exc).__name__}")
+            last = NotionError(f"Notion 网络错误：{type(exc).__name__}", network=True)
             uncertain = not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
         else:
             if resp.is_success:
-                return resp.json()
-            try:
-                detail = resp.json().get("message", resp.text)
-            except (ValueError, AttributeError):
-                detail = resp.text
-            last = NotionError(f"Notion {resp.status_code}：{str(detail)[:300]}", resp.status_code)
-            if resp.status_code != 429 and resp.status_code < 500:
-                raise last
-            uncertain = resp.status_code >= 500
-            try:
-                wait = float(resp.headers.get("retry-after", wait))
-            except ValueError:
-                pass
+                try:
+                    return resp.json()
+                except ValueError:
+                    # Malformed success response: the write may already have committed.
+                    last = NotionError("Notion 返回无法解析的成功响应", network=True)
+                    uncertain = True
+                    resp = None
+            if resp is not None:
+                try:
+                    detail = resp.json().get("message", resp.text)
+                except (ValueError, AttributeError):
+                    detail = resp.text
+                try:
+                    retry_after = int(resp.headers.get("retry-after", ""))
+                except ValueError:
+                    retry_after = None
+                last = NotionError(f"Notion {resp.status_code}：{str(detail)[:300]}", resp.status_code,
+                                   retry_after=retry_after)
+                if not last.retryable:
+                    raise last
+                uncertain = resp.status_code != 429
+                if retry_after is not None:
+                    wait = retry_after
         is_non_idempotent = (method == "POST" and path == "/pages") or (
             method == "PATCH" and path.startswith("/blocks/") and path.endswith("/children")
         )
@@ -145,8 +161,9 @@ async def _request(client: httpx.AsyncClient, method: str, path: str, *, confirm
                 await asyncio.sleep(1)
                 if page := await confirm_created():
                     return page
+            last.uncertain = True
             raise last
-        if attempt < 3:
+        if attempt + 1 < attempts:
             await asyncio.sleep(max(0.0, min(wait, 10.0)))
     raise last or NotionError("Notion 请求失败")
 
@@ -349,12 +366,46 @@ def _telegram_key(metadata: dict) -> str:
 
 
 async def _append_blocks_batched(client: httpx.AsyncClient, page_id: str, blocks: list[dict], *,
-                                 confirm_created=None, token: str = "") -> None:
+                                 confirm_created=None, token: str = "", journal: str = "") -> None:
+    job = current_job.get()
     for start in range(0, len(blocks), MAX_CHILDREN_PER_BATCH):
         chunk = blocks[start:start + MAX_CHILDREN_PER_BATCH]
+        if job is not None and journal:
+            name = f"append:{journal}:{start}"
+            if name in job.data.get("writes", {}):
+                saved = job.data["writes"][name]
+                if saved == "done":
+                    continue
+                prior = (await _list_blocks(client, page_id, token=token))[saved:]
+                if prior:
+                    if len(prior) < len(chunk) or not all(
+                        _same_notion_block(expected, actual) for expected, actual in zip(chunk, prior)
+                    ):
+                        raise NotionError("Notion 追加结果无法确认，已保留待写内容")
+                    await job.save(writes={**job.data.get("writes", {}), name: "done"})
+                    continue
+            else:
+                offset = len(await _list_blocks(client, page_id, token=token))
+                await job.save(writes={**job.data.get("writes", {}), name: offset})
         await _request(client, "PATCH", f"/blocks/{page_id}/children",
                        confirm_created=confirm_created if start == 0 else None,
                        token=token, json={"children": chunk})
+        if job is not None and journal:
+            await job.save(writes={**job.data.get("writes", {}), name: "done"})
+
+
+def _same_notion_block(expected, actual):
+    # The API adds server fields and moves child blocks to a separate listing.
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and all(
+            _same_notion_block(value, actual.get(key)) for key, value in expected.items()
+            if key not in {"object", "children"}
+        )
+    if isinstance(expected, list):
+        return isinstance(actual, list) and len(actual) == len(expected) and all(
+            _same_notion_block(a, b) for a, b in zip(expected, actual)
+        )
+    return expected == actual
 
 
 async def _list_blocks(client: httpx.AsyncClient, page_id: str, *, token: str = "") -> list[dict]:
@@ -479,7 +530,15 @@ async def upload_file(client: httpx.AsyncClient, attachment: tuple[bytes, str, s
     if len(filename.encode("utf-8")) > 900:
         stem, dot, ext = filename.rpartition(".")
         filename = (stem or filename).encode("utf-8")[:800].decode("utf-8", "ignore") + (dot + ext[:20] if stem else "")
-    upload = await _request(client, "POST", "/file_uploads", token=token, json={})
+    file_key = hashlib.sha256(filename.encode() + b"\0" + content).hexdigest()
+    job = current_job.get()
+    name = f"file:{file_key}"
+    already_reserved = bool(job and name in job.data.get("steps", {}))
+    upload = await checkpoint(name, lambda: _request(client, "POST", "/file_uploads", token=token, json={}))
+    if already_reserved:
+        existing = await _request(client, "GET", f"/file_uploads/{upload['id']}", token=token)
+        if existing.get("status") == "uploaded":
+            return upload["id"]
     uploaded = await _request(client, "POST", f"/file_uploads/{upload['id']}/send", token=token,
                               files={"file": (filename, content, mime_type)})
     if uploaded.get("status") != "uploaded":
@@ -552,9 +611,21 @@ async def save_to_notion(result, source_type: str, url: str, status: str, raw_co
         return await _lookup_page(client, ds_id, page_filter, token=token)
 
     tenant_prefix = f"t{scope.get('tenant_id', 0)}:" if scope else ""
+    job = current_job.get()
+    journal = f"page:{ds_id}:{telegram_key or clip_key}"
     async with _serialized_write(f"{tenant_prefix}{clip_key or lookup_url or telegram_key}"):
-        if existing := await find_page():
+        draft = job.data.get("pages", {}).get(journal) if job else None
+        if draft and (telegram_key or clip_key):
+            exact_filter = _lookup_filter(schema, "", telegram_key, clip_key)
+            existing = await _lookup_page(client, ds_id, exact_filter, token=token)
+        else:
+            existing = await find_page()
+        if existing:
+            if draft and draft["trailing"]:
+                await _append_blocks_batched(client, existing["id"], draft["trailing"], token=token, journal=journal)
             return existing["url"], True
+        if draft and not page_filter:
+            raise NotionError("Notion 归档缺少可确认的去重键，已保留待写任务")
         other_db = _destination(not inbox, scope)
         if other_db and _clean_id(other_db) != _clean_id(db_id) and (lookup_url or telegram_key or clip_key):
             try:
@@ -608,8 +679,15 @@ async def save_to_notion(result, source_type: str, url: str, status: str, raw_co
         for idx, att in enumerate(all_attachments, 1):
             caption = "Telegram 原始附件" if len(all_attachments) == 1 else f"Telegram 原始附件 #{idx} ({att[2]})"
             try:
-                attachment_blocks.append(await _upload_attachment(client, att, token=token, caption=caption))
+                attachment_blocks.append(await checkpoint(
+                    f"upload:{journal}:{idx}",
+                    lambda: _upload_attachment(client, att, token=token, caption=caption),
+                ))
+            except StateUnavailable:
+                raise
             except (NotionError, KeyError, ValueError) as exc:
+                if job and isinstance(exc, NotionError) and exc.retryable:
+                    raise
                 log.warning("Notion 原始媒体上传失败：%s", type(exc).__name__)
                 attachment_blocks.append({"object": "block", "type": "paragraph", "paragraph": {
                     "rich_text": rich_text(f"原始附件 {att[2]} 未上传到 Notion，请在对应的 Telegram 消息中查看。")}})
@@ -718,6 +796,8 @@ async def save_to_notion(result, source_type: str, url: str, status: str, raw_co
         body = {"parent": {"type": "data_source_id", "data_source_id": ds_id},
                 "properties": properties, "children": initial_children}
         confirm_created = find_page if page_filter else None
+        if job is not None:
+            await job.save(pages={**job.data.get("pages", {}), journal: {"trailing": trailing_children}})
         try:
             page = await _request(client, "POST", "/pages", confirm_created=confirm_created, token=token, json=body)
         except NotionError as exc:
@@ -754,7 +834,7 @@ async def save_to_notion(result, source_type: str, url: str, status: str, raw_co
             _schema_cache.pop(_cache_key(ds_id, token), None)
             page = await _request(client, "POST", "/pages", confirm_created=confirm_created, token=token, json=body)
         if trailing_children:
-            await _append_blocks_batched(client, page["id"], trailing_children, token=token)
+            await _append_blocks_batched(client, page["id"], trailing_children, token=token, journal=journal)
         return page["url"], False
 
 
@@ -771,6 +851,7 @@ async def enrich_notion_page(page_id_or_url: str, *, source_type: str, url: str 
     page_id = _clean_id(page_id_or_url)
     page = await _request(client, "GET", f"/pages/{page_id}", token=token)
     marker = f"补充来源 · {source_type}" + (f" · {source_key}" if source_key else "")
+    journal = f"enrich:{page_id}:{source_key}"
 
     async def find_marker() -> dict | None:
         for block in await _list_blocks(client, page_id, token=token):
@@ -779,7 +860,9 @@ async def enrich_notion_page(page_id_or_url: str, *, source_type: str, url: str 
         return None
 
     async with _serialized_write(f"enrich:{page_id}:{source_key or source_type}"):
-        if source_key and await find_marker():
+        job = current_job.get()
+        writes = (job.data.get("writes", {}) if job else {})
+        if source_key and not any(key.startswith(f"append:{journal}:") for key in writes) and await find_marker():
             return page["url"], True
         blocks: list[dict] = [{"object": "block", "type": "heading_2", "heading_2": {
             "rich_text": rich_text(marker)}}]
@@ -802,13 +885,21 @@ async def enrich_notion_page(page_id_or_url: str, *, source_type: str, url: str 
             blocks += _text_section("补充来源正文", raw_content[:24000])
         for idx, att in enumerate(attachments or [], 1):
             try:
-                blocks.append(await _upload_attachment(client, att, token=token, caption=f"补充附件 #{idx} ({att[2]})"))
+                blocks.append(await checkpoint(
+                    f"upload:enrich:{page_id}:{source_key}:{idx}",
+                    lambda: _upload_attachment(client, att, token=token, caption=f"补充附件 #{idx} ({att[2]})"),
+                ))
+            except StateUnavailable:
+                raise
             except (NotionError, KeyError, ValueError) as exc:
+                if job and isinstance(exc, NotionError) and exc.retryable:
+                    raise
                 log.warning("补充附件上传失败：%s", type(exc).__name__)
                 blocks.append({"object": "block", "type": "paragraph", "paragraph": {
                     "rich_text": rich_text(f"补充附件 {att[2]} 未上传到 Notion，请在 Telegram 消息中查看。")}})
 
-        await _append_blocks_batched(client, page_id, blocks, confirm_created=find_marker, token=token)
+        await _append_blocks_batched(client, page_id, blocks, confirm_created=find_marker, token=token,
+                                     journal=journal)
 
         prop_updates: dict = {}
         if tags:

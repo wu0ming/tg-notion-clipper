@@ -8,6 +8,12 @@ service=${3:-tg-notion-clipper}
 queue=${4:-clipper-telegram}
 cloud=(--project "$project" --quiet)
 url=$(gcloud run services describe "$service" --region "$region" "${cloud[@]}" --format='value(status.url)')
+if ! gcloud run services describe "$service" --region "$region" "${cloud[@]}" \
+    --flatten='spec.template.spec.containers[].env[]' --filter='spec.template.spec.containers.env.name=TELEGRAM_STATE_BUCKET' \
+    --format='value(spec.template.spec.containers.env.value)' | grep -q .; then
+    echo 'Configure TELEGRAM_STATE_BUCKET before enabling the bounded Telegram queue.' >&2
+    exit 1
+fi
 identity=$(gcloud run services describe "$service" --region "$region" "${cloud[@]}" --format='value(spec.template.spec.serviceAccountName)')
 if [[ -z $identity ]]; then
     number=$(gcloud projects describe "$project" --format='value(projectNumber)')
@@ -21,7 +27,7 @@ else
 fi
 gcloud tasks queues "$operation" "$queue" --location "$region" "${cloud[@]}" \
     --max-concurrent-dispatches=2 --max-dispatches-per-second=2 \
-    --max-attempts=-1 --max-retry-duration=0s --min-backoff=30s --max-backoff=3600s --max-doublings=6
+    --max-attempts=4 --max-retry-duration=0s --min-backoff=30s --max-backoff=120s --max-doublings=2
 gcloud tasks queues add-iam-policy-binding "$queue" --location "$region" "${cloud[@]}" \
     --member="serviceAccount:$identity" --role=roles/cloudtasks.enqueuer
 gcloud run services update "$service" --region "$region" "${cloud[@]}" \

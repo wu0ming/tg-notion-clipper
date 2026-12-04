@@ -11,6 +11,7 @@ Changelog:
   - #13 统一 /ingest 入口、持久任务队列与租户月度额度控制
 """
 import asyncio
+import base64
 import contextvars
 import hashlib
 import hmac
@@ -18,8 +19,10 @@ import json
 import logging
 import os
 import re
+import traceback
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from dataclasses import fields
 from weakref import WeakValueDictionary
 
 import httpx
@@ -27,6 +30,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
 from album_aggregator import (
+    KnowledgeUnit,
     combine_unit_materials,
     coordinator as album_coordinator,
     parse_album_member,
@@ -42,6 +46,7 @@ from config import UserContext, env, resolve_user_context
 from gemini_processor import AnalysisResult, analyze_content, plan_album_units_llm, recover_web
 from notion_writer import (
     _clean_id,
+    NotionError,
     append_telegram_note,
     close_client,
     enrich_notion_page,
@@ -53,8 +58,12 @@ from notion_writer import (
     save_to_notion,
     update_page_tags,
 )
-from router import smart_fetch
+from router import FetchResult, smart_fetch
 from telegram_media import TelegramMedia, download_media, extract_media, extract_pdf_text_layer
+from telegram_archive import (
+    ARCHIVE_TIMEOUT, LEASE_SECONDS, MAX_ATTEMPTS, AnalysisUncertain, ArchiveJob,
+    StateUnavailable, checkpoint, current_job, now, retry_delay, task_key,
+)
 from telegram_source import explicit_note, forward_source
 from template_config import get_template
 from utils import (
@@ -68,7 +77,7 @@ from utils import (
     url_fingerprint,
 )
 from video_archive_writer import VideoRequest, evidence_blocks, prepare_video, requested_video, strip_share_title
-from video_pipeline import extract_frames_from_bytes
+from video_pipeline import VideoAsset, extract_frames_from_bytes
 
 
 class _CloudRunFormatter(logging.Formatter):
@@ -94,6 +103,32 @@ def _setup_logging() -> None:
 
 _setup_logging()
 log = logging.getLogger("clipper")
+
+
+def _safe_failure(exc: BaseException) -> str:
+    """Keep stack locations while treating arbitrary exception text as private input."""
+    parts = []
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        message = str(exc)
+        # Some Python exceptions embed the offending input, which can be a secret
+        # or private clip. Keep only known fixed diagnostics; never log the value.
+        if re.match(r"^invalid literal for int\(\) with base \d+: ", message):
+            message = message.split(":", 1)[0] + ": [redacted]"
+        elif isinstance(exc, NotionError) and exc.code is not None:
+            message = f"Notion HTTP {exc.code}: [redacted]"
+        elif isinstance(exc, json.JSONDecodeError):
+            message = f"invalid JSON at line {exc.lineno}, column {exc.colno}"
+        elif message in {"Telegram 未返回可下载的附件路径", "Telegram 返回了一个空附件"}:
+            pass
+        else:
+            message = "[redacted]"
+        frames = traceback.extract_tb(exc.__traceback__)
+        locations = " > ".join(f"{os.path.basename(f.filename)}:{f.lineno}:{f.name}" for f in frames[-30:])
+        parts.append(f"{type(exc).__name__}: {message}; stack={locations or '[unavailable]'}")
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return " | caused by: ".join(parts)
 
 _tg_client: httpx.AsyncClient | None = None
 _tg_loop: asyncio.AbstractEventLoop | None = None
@@ -171,6 +206,8 @@ async def tg_call(method: str, payload: dict) -> dict | None:
         data = response.json()
         if response.is_success and data.get("ok"):
             return data
+        if method == "editMessageText" and "message is not modified" in str(data.get("description", "")).lower():
+            return {"ok": True}
         log.warning("Telegram %s 调用失败：HTTP %s", method, response.status_code)
     except Exception as exc:
         log.warning("Telegram %s 调用失败：%s", method, type(exc).__name__)
@@ -329,18 +366,53 @@ async def _find_cross_source_page(url: str, project_key: str, scope: dict | None
         return None
 
 
+async def _fetch_for_archive(url):
+    key = hashlib.sha256(url.encode()).hexdigest()[:16]
+    return await checkpoint(f"fetch:{key}", lambda: smart_fetch(url),
+                            pack=lambda result: {f.name: getattr(result, f.name, f.default) for f in fields(FetchResult)},
+                            unpack=lambda result: FetchResult(**result))
+
+
+async def _analyze_for_archive(key, *args, **kwargs):
+    return await checkpoint(f"analysis:{key}", lambda: analyze_content(*args, **kwargs), paid=True,
+                            pack=lambda value: [value[0].model_dump(mode="json"), None, value[2]],
+                            unpack=lambda value: (AnalysisResult.model_validate(value[0]), None, value[2]))
+
+
+async def _recover_for_archive(url, note):
+    key = hashlib.sha256(f"{url}\0{note}".encode()).hexdigest()[:16]
+    return await checkpoint(f"recover:{key}", lambda: recover_web(url, note), paid=True)
+
+
+def _pack_video(output):
+    asset = output["asset"]
+    return {**output,
+            "asset": {f.name: getattr(asset, f.name) for f in fields(VideoAsset)
+                      if f.name not in {"media_bytes", "keyframes"}},
+            "result": output["result"].model_dump(mode="json"),
+            **{kind: [[sec, base64.b64encode(data).decode("ascii"), mime] for sec, data, mime in output[kind]]
+               for kind in ("frames", "clips")}}
+
+
+def _unpack_video(output):
+    return {**output, "asset": VideoAsset(**output["asset"]), "result": AnalysisResult.model_validate(output["result"]),
+            **{kind: [(sec, base64.b64decode(data), mime) for sec, data, mime in output[kind]]
+               for kind in ("frames", "clips")}}
+
+
 async def _archive_requested_video(request: VideoRequest, message: dict, ctx: UserContext | None) -> tuple[str, str]:
     scope = _ctx_scope(ctx)
     chat_id = (message.get("chat") or {}).get("id")
     message_id = message.get("message_id")
     tg_key = f"{chat_id}:{message_id}" if chat_id is not None and message_id else ""
-    if tg_key and (page := await find_existing_page(telegram_key=tg_key, scope=scope)):
+    if tg_key and not _has_archive_write() and (page := await find_existing_page(telegram_key=tg_key, scope=scope)):
         return _duplicate_receipt(page["url"])
 
     categories, _ = await get_categories(**({"config_db": ctx.config_db, "notion_token": ctx.notion_token} if ctx else {}))
-    output = await prepare_video(request, _get_tg_client(), categories)
+    output = await checkpoint("video", lambda: prepare_video(request, _get_tg_client(), categories),
+                              pack=_pack_video, unpack=_unpack_video, paid=True)
     asset, result, status = output["asset"], output["result"], output["status"]
-    blocks, warnings = await evidence_blocks(request, output, ctx.notion_token if ctx else "")
+    blocks, warnings = await checkpoint("video-evidence", lambda: evidence_blocks(request, output, ctx.notion_token if ctx else ""))
     if warnings and status == "PASS":
         status = "PARTIAL"
     note = "；".join(filter(None, [output.get("note", ""), *warnings]))
@@ -397,14 +469,17 @@ async def _archive_message(text: str, entities: list | None, message: dict,
         return await _archive_requested_video(instruction, message, user_ctx)
     forward = forward_source(message)
     raw_url, accompanying = extract_url(text, entities)
+    url = ""
+    if raw_url:
+        try:
+            url = normalize_url(raw_url)
+        except ValueError:
+            return await _archive_clip(text, message, media, forward, None, text,
+                                       user_ctx=user_ctx, force_refetch=force_refetch, invalid_url=raw_url)
     if not raw_url or media:
         return await _archive_clip(text, message, media, forward, raw_url, accompanying,
                                    user_ctx=user_ctx, force_refetch=force_refetch)
 
-    try:
-        url = normalize_url(raw_url)
-    except ValueError:
-        url = ""
     has_new_material = bool(message.get("message_id") and (forward or accompanying))
     dedup = not has_new_material and not force_refetch
     if not url or not dedup:
@@ -423,7 +498,8 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
                         raw_url: str | None, accompanying: str, *, url: str = "",
                         deduplicate_by_url: bool = True,
                         user_ctx: UserContext | None = None,
-                        force_refetch: bool = False) -> tuple[str, str]:
+                        force_refetch: bool = False,
+                        invalid_url: str = "") -> tuple[str, str]:
     scope = _ctx_scope(user_ctx)
     tenant_id = user_ctx.user_id if user_ctx is not None else 0
     cat_kwargs = {"config_db": user_ctx.config_db, "notion_token": user_ctx.notion_token} if user_ctx is not None else {}
@@ -447,7 +523,7 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
     analyze = True
     fetched_model_content = None
     reference_links = ()
-    project_key = extract_project_key(url or raw_url or "", text, source)
+    project_key = "" if invalid_url else extract_project_key(url or raw_url or "", text, source)
     explicit_split = bool(re.search(r"#独立\b|单独保存", tag_text))
 
     over_budget, budget_msg = _budget_status(user_ctx)
@@ -468,13 +544,15 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
             status, tier, analyze = "FALLBACK", "Tier4-Fallback", False
     elif raw_url:
         input_type = "Link"
-        if deduplicate_by_url:
+        if deduplicate_by_url and not _has_archive_write():
             find_kwargs = {"scope": scope} if scope is not None else {}
             if duplicate := await _find_duplicate(url, **find_kwargs):
                 return _duplicate_receipt(duplicate)
 
         try:
-            fetched = await smart_fetch(raw_url)
+            fetched = await _fetch_for_archive(raw_url)
+        except StateUnavailable:
+            raise
         except Exception as exc:
             source, content, status, note = "Web", "", "FALLBACK", f"链接抓取失败（{type(exc).__name__}）"
         else:
@@ -485,7 +563,7 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
             reference_links = getattr(fetched, "reference_links", ())
             if fetched.clean_url != url:
                 url = fetched.clean_url
-                if deduplicate_by_url:
+                if deduplicate_by_url and not _has_archive_write():
                     find_kwargs = {"scope": scope} if scope is not None else {}
                     if duplicate := await _find_duplicate(url, **find_kwargs):
                         return _duplicate_receipt(duplicate)
@@ -494,7 +572,9 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
             status, note = "FALLBACK", "已按本地归档或额度设置保留来源，网页正文暂缺"
         if status == "NEEDS_GEMINI_WEB":
             try:
-                web_title, web_content, status, web_note = await recover_web(url, user_note or accompanying_text)
+                web_title, web_content, status, web_note = await _recover_for_archive(url, user_note or accompanying_text)
+            except (StateUnavailable, AnalysisUncertain):
+                raise
             except Exception as exc:
                 web_title, web_content, status, web_note = "", "", "FALLBACK", f"Gemini 联网失败（{type(exc).__name__}）"
             note = "；".join(filter(None, (note, web_note)))
@@ -504,6 +584,18 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
                 status = "FALLBACK"
         if status == "FALLBACK":
             tier, analyze = "Tier4-Fallback", False
+
+    if invalid_url:
+        # This is source evidence for the normal content model, not a URL to fetch.
+        if invalid_url not in text:
+            content = "\n\n".join(filter(None, (content, f"【未验证链接，仅作原文参考】\n{invalid_url}")))
+        note = "；".join(filter(None, (note, "链接格式无法识别，已保留原始内容")))
+        if status == "PASS":
+            status = "PARTIAL"
+        if media and not media_bytes and (text.strip() or content):
+            status, analyze = "PARTIAL", True
+            if not forward and text.strip():
+                content = "\n\n".join(filter(None, (text, content)))
 
     # PDF 优先文本层；视频分类只取有限预览图。
     model_media_parts: list[tuple[bytes, str]] | None = None
@@ -555,7 +647,9 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
                 a_kwargs["local_only"] = True
             if user_ctx is not None:
                 a_kwargs.update(tenant_id=tenant_id, request_key=req_key, **cat_kwargs)
-            result, _, model = await analyze_content(source, title, model_content, user_note, status, **a_kwargs)
+            result, _, model = await _analyze_for_archive("single", source, title, model_content, user_note, status, **a_kwargs)
+        except (StateUnavailable, AnalysisUncertain):
+            raise
         except Exception as exc:
             log.warning("Gemini 分类暂不可用：%s", type(exc).__name__)
             note = "；".join(filter(None, (note, f"AI 分类暂不可用（{type(exc).__name__}）")))
@@ -691,7 +785,14 @@ async def _archive_album(members: list[dict], *, user_ctx: UserContext | None = 
     requested_tags = [tag for member in parsed_members if not member.forward
                       for tag in re.findall(r"(?<!\w)#([\w]+)", member.text)]
     album_local = over_budget or local_archive_requested(requested_tags)
-    units = await plan_knowledge_units(parsed_members, downloaded, llm_planner=None if album_local else plan_album_units_llm)
+    members_by_id = {member.message_id: member for member in parsed_members}
+    units = await checkpoint(
+        "album-plan", lambda: plan_knowledge_units(parsed_members, downloaded, llm_planner=None if album_local else plan_album_units_llm),
+        paid=not album_local,
+        pack=lambda plan: [[unit.unit_index, [m.message_id for m in unit.members], unit.topic, unit.reason, unit.mode] for unit in plan],
+        unpack=lambda plan: [KnowledgeUnit(index, [members_by_id[mid] for mid in ids], topic, reason, mode)
+                             for index, ids, topic, reason, mode in plan],
+    )
     url_fetch_cache: dict[str, object] = {}
     summary_lines = [f"📦 相册已归档（共 {len(parsed_members)} 条素材 → {len(units)} 篇笔记）"]
     any_degraded = False
@@ -733,7 +834,9 @@ async def _archive_album(members: list[dict], *, user_ctx: UserContext | None = 
             if url:
                 if url not in url_fetch_cache:
                     try:
-                        url_fetch_cache[url] = await smart_fetch(raw_url)
+                        url_fetch_cache[url] = await _fetch_for_archive(raw_url)
+                    except StateUnavailable:
+                        raise
                     except Exception as exc:
                         url_fetch_cache[url] = exc
                 cached_fetch = url_fetch_cache[url]
@@ -753,12 +856,14 @@ async def _archive_album(members: list[dict], *, user_ctx: UserContext | None = 
                         status, note = "PARTIAL", "已按本地归档或额度设置保留来源，网页正文暂缺"
                     if status == "NEEDS_GEMINI_WEB":
                         try:
-                            wt, wc, ws, wn = await recover_web(url, user_note or accompanying_text)
+                            wt, wc, ws, wn = await _recover_for_archive(url, user_note or accompanying_text)
                             note = "；".join(filter(None, (note, wn)))
                             if ws in {"PASS", "PARTIAL"} and wc:
                                 title, content, status, channel = wt or title, wc, ws, "Gemini 联网"
                             else:
                                 status = "PARTIAL" if unit_attachments else "FALLBACK"
+                        except (StateUnavailable, AnalysisUncertain):
+                            raise
                         except Exception as exc:
                             note = "；".join(filter(None, (note, f"Gemini 联网失败（{type(exc).__name__}）")))
                             status = "PARTIAL" if unit_attachments else "FALLBACK"
@@ -784,7 +889,10 @@ async def _archive_album(members: list[dict], *, user_ctx: UserContext | None = 
                 a_kwargs["local_only"] = True
             if user_ctx is not None:
                 a_kwargs.update(tenant_id=tenant_id, **cat_kwargs)
-            result, _, _ = await analyze_content(source, title or unit.topic, model_content, user_note, status, **a_kwargs)
+            result, _, _ = await _analyze_for_archive(str(unit.unit_index), source, title or unit.topic,
+                                                     model_content, user_note, status, **a_kwargs)
+        except (StateUnavailable, AnalysisUncertain):
+            raise
         except Exception as exc:
             log.warning("相册单元 AI 分类失败：%s", type(exc).__name__)
             categories, _ = await get_categories(**cat_kwargs)
@@ -910,7 +1018,8 @@ async def _append_late_album_member(album_key: str, message: dict, *, user_ctx: 
                 a_kwargs["local_only"] = True
             if user_ctx is not None:
                 a_kwargs.update(tenant_id=tenant_id, request_key=f"tg-late:{tenant_id}:{msg_id}", **cat_kwargs)
-            late_res, _, _ = await analyze_content(
+            late_res, _, _ = await _analyze_for_archive(
+                "late",
                 "Telegram",
                 member.media.file_name if member.media else "相册补充素材",
                 model_text if not member.forward else f"【Telegram 转发内容】\n{member.text}",
@@ -922,6 +1031,8 @@ async def _append_late_album_member(album_key: str, message: dict, *, user_ctx: 
             late_extracted = getattr(late_res, "extracted_text", "") or ""
             late_key_points = list(late_res.key_points or [])
             late_tags = list(late_res.tags or [])
+        except (StateUnavailable, AnalysisUncertain):
+            raise
         except Exception as exc:
             log.warning("晚到相册素材 AI 分析失败，仍保留原附件：%s", type(exc).__name__)
 
@@ -1069,6 +1180,141 @@ def _extract_receipt_notion_url(receipt: str) -> str | None:
     return None
 
 
+def _retryable_archive_error(exc: Exception) -> bool:
+    if isinstance(exc, NotionError):
+        return exc.retryable
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (408, 429) or 500 <= exc.response.status_code < 600
+    if isinstance(exc, (ValueError, TypeError, KeyError, PermissionError, AnalysisUncertain)):
+        return False
+    # Unknown failures get the same finite budget as a temporary service error.
+    return True
+
+
+def _has_archive_write():
+    job = current_job.get()
+    return bool(job and job.data.get("pages"))
+
+
+async def _register_archive(job, message, tenant, *, members=None, update=None):
+    cutoff = int(env("TELEGRAM_STATE_CUTOVER") or 0)
+    old_delivery = bool(cutoff and (message.get("edit_date") or message.get("date") or 0) < cutoff)
+    await job.save(status="held" if old_delivery else "pending", tenant=tenant, chat=message["chat"]["id"],
+                   message=message, update=update, members=members, attempts=0,
+                   error="Pre-cutover delivery; prior AI usage unknown" if old_delivery else "")
+    if old_delivery:
+        log.info("archive held task=%s reason=pre-cutover", job.key)
+    return not old_delivery
+
+
+async def _register_queued_archive(update):
+    if not _durable_archive_enabled():
+        return True
+    message = update.get("message") or update["edited_message"]
+    if not isinstance(message.get("message_id"), int):
+        return True
+    tenant = message["from"]["id"]
+    job = await ArchiveJob.load(task_key(tenant, message["chat"]["id"], update["update_id"]))
+    if job.data:
+        return job.data.get("status") not in {"done", "failed", "held"}
+    return await _register_archive(job, message, tenant, update=update)
+
+
+async def _run_archive(job: ArchiveJob, message: dict, ctx: UserContext, work, *, members=None, update=None):
+    timestamp = now()
+    data = job.data
+    status = data.get("status")
+    if status == "running" and data["lease_until"] > timestamp:
+        return "", "👎"
+    if status == "retry" and data["next_run"] > timestamp:
+        return "", "👎"
+    if status in {"done", "failed", "held"}:
+        return "", "👌"
+    chat_id, message_id = message["chat"]["id"], message.get("message_id")
+    if not data:
+        if not await _register_archive(job, message, ctx.user_id, members=members, update=update):
+            return "", "👌"
+    attempts = job.data["attempts"]
+    if status == "notify":
+        receipt, reaction, terminal = (job.data[k] for k in ("receipt", "reaction", "terminal"))
+    else:
+        if attempts >= MAX_ATTEMPTS:
+            receipt, reaction, terminal = "❌ 归档未完成，任务已保留。", "👎", "failed"
+        else:
+            attempts += 1
+            await job.save(status="running", lease_until=timestamp + LEASE_SECONDS, attempts=attempts)
+            if "status_message" not in job.data:
+                # Record the send intent first. Telegram offers no idempotency key for this call.
+                await job.save(status_message=None)
+                await set_reaction(chat_id, message_id, "👀")
+                status_message, _ = await asyncio.gather(
+                    reply(chat_id, "⏳ 正在处理并准备归档…", message_id),
+                    tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}),
+                )
+                if status_message:
+                    await job.save(status_message=status_message)
+            token = current_job.set(job)
+            started = now()
+            try:
+                async with asyncio.timeout(ARCHIVE_TIMEOUT):
+                    async with _slots():
+                        receipt, reaction = await work()
+                terminal = "done"
+            except StateUnavailable:
+                raise
+            except Exception as exc:
+                retry = attempts < MAX_ATTEMPTS and _retryable_archive_error(exc)
+                log.error("archive task=%s attempt=%s/%s elapsed_ms=%d retry=%s %s", job.key, attempts,
+                          MAX_ATTEMPTS, (now() - started) * 1000, retry, _safe_failure(exc))
+                if retry:
+                    await job.save(status="retry", next_run=now() + retry_delay(attempts, getattr(exc, "retry_after", None)),
+                                   error=type(exc).__name__)
+                    return "", "👎"
+                why = "上次分析结果未能确认" if isinstance(exc, AnalysisUncertain) else type(exc).__name__
+                receipt, reaction, terminal = f"❌ 归档未完成（{why}），任务已保留。", "👎", "failed"
+                await job.save(error=why)
+            finally:
+                current_job.reset(token)
+        if terminal == "failed":
+            receipt += f"\n任务编号：{job.key}"
+            if not any(step.get("started") for step in job.data.get("steps", {}).values()):
+                receipt += f"\n修正原因后可发送 /retryclip {job.key} 恢复。"
+        await job.save(status="notify", receipt=receipt, reaction=reaction, terminal=terminal, notify_attempts=0)
+    notify_attempts = job.data["notify_attempts"]
+    if job.data.get("notify_until", 0) > now():
+        return "", "👎"
+    await job.save(notify_attempts=notify_attempts + 1, notify_until=now() + 15)
+    status_message = job.data.get("status_message")
+    if notify_attempts == 0:
+        for member in (members or [message]):
+            await set_reaction(chat_id, member.get("message_id"), reaction)
+    if status_message:
+        payload = {"chat_id": chat_id, "message_id": status_message, "text": truncate(receipt, 4000),
+                   "disable_web_page_preview": True}
+        if page_url := _extract_receipt_notion_url(receipt):
+            if page_id := _clean_id(page_url):
+                if keyboard := build_clip_keyboard(page_id, is_duplicate=reaction == "👍",
+                                                   has_url="http" in (message.get("text") or message.get("caption") or "")):
+                    payload["reply_markup"] = keyboard
+        edited = await tg_call("editMessageText", payload)
+        if edited:
+            log.info("archive status message edited task=%s", job.key)
+        if not edited and notify_attempts + 1 < MAX_ATTEMPTS:
+            return "", "👎"
+    # Successful archives only need a small replay tombstone.
+    if terminal == "done":
+        job.data = {
+            "status_message": status_message, "member_ids": [m["message_id"] for m in members or []],
+            **{field: job.data[field] for field in ("tenant", "chat", "resume_id") if field in job.data},
+        }
+    await job.save(status=terminal, notify_until=0)
+    return receipt, reaction if terminal == "done" else "🤔"
+
+
+def _durable_archive_enabled():
+    return bool(env("TELEGRAM_STATE_BUCKET")) or (not os.environ.get("K_SERVICE") and store_available())
+
+
 async def _process_message(update: dict) -> bool:
     if cb := update.get("callback_query"):
         return await _handle_callback_query(cb)
@@ -1098,6 +1344,34 @@ async def _process_message(update: dict) -> bool:
     if cmd in ("/start", "/help"):
         await reply(chat_id, HELP_TEXT, message_id)
         return True
+    if cmd == "/retryclip" and _durable_archive_enabled():
+        args = text.strip().split()
+        key = args[1] if len(args) == 2 else ""
+        if not re.fullmatch(r"[a-f0-9]{32}", key):
+            await reply(chat_id, "用法：/retryclip <任务编号>", message_id)
+            return True
+        job = await ArchiveJob.load(key)
+        if job.data.get("tenant") != user_id or job.data.get("chat") != chat_id:
+            await reply(chat_id, "未找到此会话的任务。", message_id)
+            return True
+        resume_id = update.get("update_id", message_id)
+        same_command = job.data.get("resume_id") == resume_id
+        if same_command and job.data.get("status") in {"done", "failed"}:
+            return True
+        if not same_command and (job.data.get("status") != "failed" or any(
+            step.get("started") for step in job.data.get("steps", {}).values()
+        )):
+            await reply(chat_id, "该任务当前无法安全重试。", message_id)
+            return True
+        original = job.data["message"]
+        if not same_command:
+            await job.save(status="pending", attempts=0, resume_id=resume_id)
+        if members := job.data.get("members"):
+            _, reaction = await _run_archive(job, original, user_ctx, lambda: _archive_album(members, user_ctx=user_ctx),
+                                             members=members)
+        else:
+            _, reaction = await _run_archive(job, original, user_ctx, lambda: _archive_original(original, user_ctx))
+        return reaction != "👎"
     if cmd == "/clipkey":
         if message["chat"].get("type") != "private":
             await reply(chat_id, "请在与 Bot 的私聊中获取配对码。", message_id)
@@ -1214,10 +1488,45 @@ async def _process_message(update: dict) -> bool:
 
     # #5 相册聚合路径
     if (mgid := message.get("media_group_id")) and not requested_video(text, entities, message, media):
+        key = task_key(user_id, chat_id, f"album:{mgid}")
+        if _durable_archive_enabled():
+            saved_job = await ArchiveJob.load(key)
+            if saved_job.data.get("status") == "done":
+                if message_id in saved_job.data["member_ids"]:
+                    return True
+                late_job = await ArchiveJob.load(task_key(user_id, chat_id, f"late:{message_id}"))
+                async def save_late():
+                    album_key = album_coordinator.album_key(user_id, chat_id, str(mgid))
+                    return await _append_late_album_member(album_key, message, user_ctx=user_ctx) or ("相册素材已在归档中。", "👍")
+                _, reaction = await _run_archive(late_job, message, user_ctx, save_late, update=update)
+                return reaction != "👎"
+            if saved_job.data.get("status") in {"running", "retry", "notify", "pending"}:
+                saved_members = saved_job.data["members"]
+                if any(member.get("message_id") == message_id for member in saved_members):
+                    _, reaction = await _run_archive(
+                        saved_job, saved_members[0], user_ctx, lambda: _archive_album(saved_members, user_ctx=user_ctx),
+                        members=saved_members,
+                    )
+                    return reaction != "👎"
+                # Let the in-flight attempt finish before handling a late member.
+                return False
+            if saved_job.data.get("status") in {"failed", "held"}:
+                if any(member.get("message_id") == message_id for member in saved_job.data["members"]):
+                    return True
+                late_job = await ArchiveJob.load(task_key(user_id, chat_id, f"late:{message_id}"))
+                if not late_job.data:
+                    await late_job.save(status="held", tenant=user_id, chat=chat_id, message=message,
+                                        error="Original album did not finish")
+                return True
+
         async def mark_arrived(m_dict: dict) -> None:
             await set_reaction(chat_id, m_dict.get("message_id"), "👀")
 
         async def run_album(members: list[dict]) -> tuple[str, str]:
+            if _durable_archive_enabled():
+                job = await ArchiveJob.load(key)
+                return await _run_archive(job, members[0], user_ctx, lambda: _archive_album(members, user_ctx=user_ctx),
+                                          members=members)
             placeholder, _ = await asyncio.gather(
                 reply(chat_id, f"⏳ 正在聚合处理 {len(members)} 条相册素材…", members[0].get("message_id")),
                 tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}),
@@ -1226,7 +1535,7 @@ async def _process_message(update: dict) -> bool:
                 async with _slots():
                     receipt, reaction = await _archive_album(members, user_ctx=user_ctx)
             except Exception as exc:
-                log.error("相册归档失败：%s", type(exc).__name__)
+                log.error("相册归档失败：%s", _safe_failure(exc))
                 receipt, reaction = f"❌ 相册写入失败（{type(exc).__name__}）。请稍后重试。", "👎"
             for m_item in members:
                 await set_reaction(chat_id, m_item.get("message_id"), reaction)
@@ -1253,6 +1562,12 @@ async def _process_message(update: dict) -> bool:
         )
         return True if res is None else (res[1] != "👎")
 
+    if _durable_archive_enabled() and type(message_id) is int:
+        identifier = update.get("update_id", f"message:{message_id}")
+        job = await ArchiveJob.load(task_key(user_id, chat_id, identifier))
+        _, reaction = await _run_archive(job, message, user_ctx, lambda: _archive_original(message, user_ctx), update=update)
+        return reaction != "👎"
+
     await set_reaction(chat_id, message_id, "👀")
     placeholder, _ = await asyncio.gather(
         reply(chat_id, "⏳ 正在处理并准备归档…", message_id),
@@ -1266,7 +1581,7 @@ async def _process_message(update: dict) -> bool:
             finally:
                 _active_user_ctx.reset(ctx_token)
     except Exception as exc:
-        log.error("归档失败：%s", type(exc).__name__)
+        log.error("归档失败：%s", _safe_failure(exc))
         receipt, reaction = f"❌ 写入失败（{type(exc).__name__}）。请稍后重新发送原消息。", "👎"
     await set_reaction(chat_id, message_id, reaction)
     keyboard = None
@@ -1285,6 +1600,16 @@ async def _process_message(update: dict) -> bool:
     return reaction != "👎"
 
 
+async def _archive_original(message: dict, user_ctx: UserContext) -> tuple[str, str]:
+    text = message.get("text") or message.get("caption") or ""
+    entities = message.get("entities") or message.get("caption_entities") or []
+    token = _active_user_ctx.set(user_ctx)
+    try:
+        return await _archive_message(text, entities, message, extract_media(message))
+    finally:
+        _active_user_ctx.reset(token)
+
+
 async def process_update(update: dict) -> bool:
     """A completed replay can be acknowledged. A concurrent delivery must retry."""
     update_id = update.get("update_id")
@@ -1297,6 +1622,9 @@ async def process_update(update: dict) -> bool:
     try:
         completed = await _process_message(update)
         return completed
+    except StateUnavailable:
+        log.warning("Telegram task state unavailable; retry delivery")
+        return False
     finally:
         await _finish_update(update_id, completed)
 
@@ -1372,7 +1700,7 @@ async def telegram_webhook(request: Request,
     if not secret or not hmac.compare_digest(x_telegram_bot_api_secret_token or "", secret):
         raise HTTPException(status_code=403, detail="Invalid secret token")
     update = await request.json()
-    return await accept_update(update, process_update)
+    return await accept_update(update, process_update, register=_register_queued_archive)
 
 
 @app.post("/clip")

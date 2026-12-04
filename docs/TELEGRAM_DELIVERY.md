@@ -2,11 +2,19 @@
 
 | 运行方式 | Telegram 何时收到成功响应 | 实际执行与恢复 |
 | --- | --- | --- |
-| Cloud Run 单容器（默认） | 处理成功后。交互、相册和普通剪藏共用此入口 | 请求在处理过程中保持打开。归档失败回 HTTP 503，Telegram 可重新投递。适合低频剪藏，无需另开服务。 |
+| Cloud Run 单容器（默认） | 剪藏成功或失败任务可靠留存后 | 暂时失败回 HTTP 503，由 Telegram 再投递。配置私有状态桶即可跨缩容恢复。 |
 | Cloud Run 加 Cloud Tasks | 普通剪藏成功登记到队列后立即响应，worker 开始时发 👀 | 队列将消息回调给同一个容器。平台保留文件 ID、指令和来源元数据，媒体内容留在来源方。停机、超时、Notion 写入失败后可重试。 |
-| 本地 `python local_poll.py` | 整批更新写入 SQLite 后才推进 Telegram offset | 磁盘队列自动消费。重启时恢复未处理任务，运行时崩溃的任务在 330 秒租约后重新领取。单项最多尝试 8 次，最终失败内容保留在 SQLite。 |
+| 本地 `python local_poll.py` | 整批更新写入 SQLite 后才推进 Telegram offset | 磁盘队列自动消费。重启后由本地队列重新领取任务，实质归档尝试最多四次。 |
 
 这里的“确认”是 Telegram 和服务器之间的确认。用户界面里的 👀 代表 worker 已开始，👌 与 Notion 链接代表归档完成。相册成员、交互命令、回调按钮和超过队列负载上限的更新沿用同步通路。相册继续使用现有部署约束（单实例、单个 Uvicorn worker、并发 10）以便聚合同组消息。
+
+## 部署持久状态
+
+Cloud Run 设置 `TELEGRAM_STATE_BUCKET`，使用同区私有标准 Cloud Storage 桶。为 Cloud Run 运行身份授予该桶的对象读写权限，开启统一桶访问和禁止公开访问。状态含私人剪藏素材和中间结果，应与构建制品和公共资源分开保存。低用量可使用 Cloud Storage 免费额度，费用取决于项目的总用量。[Cloud Storage 价格](https://cloud.google.com/storage/pricing)
+
+应用先保存任务，再发送一次状态消息并记录编号。瞬时失败最多四次总尝试，指数退避加随机抖动，并尊重 Notion 的 Retry-After 秒数。普通校验、配置及权限错误直接留存。若已经调用 AI 但没有拿到可验证结果，保留任务供排查。Notion 请求结果不明时通过原有去重键和区块确认恢复。同一任务只编辑原状态消息。Telegram 若接收了初次发送但响应丢失，服务无法找回该消息编号，保留原消息反应与任务记录。
+
+修正原因后，可在原会话使用失败回执里的 `/retryclip <任务编号>`。任务编号与所属用户及会话绑定。首次迁移用 `TELEGRAM_STATE_CUTOVER` 指定旧投递时间边界（Unix 秒）：更早的更新会保存为 held，由运维检查，避免对旧任务重复调用 AI。Cloud Storage 使用 `telegram-state/v1/`，本地使用 SQLite 的 `telegram_archive_state`。回滚流量时保留状态桶与本地表，恢复新版本后继续使用相同配置。
 
 ## 启用托管队列
 
@@ -16,7 +24,7 @@
 bash infra/enable-telegram-queue.sh YOUR_PROJECT_ID us-central1 tg-notion-clipper
 ```
 
-脚本默认每秒派发不超过 2 个任务，同时最多执行 2 个，重试间隔从 30 秒递增到 1 小时。工作请求最多运行 270 秒，Cloud Tasks 派发期限为 300 秒。Cloud Run 超时应至少为 300 秒，使用原有的按请求计费和缩到 0 即可。批量导入时还可以降低队列的同时执行数。单条 Telegram 更新的编号与 bot 身份共同决定任务名，网络重试不会重复创建同名任务。Cloud Tasks 名称去重的保留期有限，最终归档仍需靠 Notion 的 TelegramKey 等记录标识去重。
+脚本默认每秒派发不超过 2 个任务，同时最多执行 2 个。队列最多派发四次，退避 30 到 120 秒。工作请求最多运行 270 秒，Cloud Tasks 派发期限为 300 秒。Cloud Run 超时应至少为 300 秒，使用原有的按请求计费和缩到 0 即可。单条 Telegram 更新的编号与 bot 身份共同决定任务名，最终归档仍使用应用任务状态与 Notion 的 TelegramKey 核对重复投递。
 
 将脚本设置的 `TELEGRAM_DELIVERY_MODE`、`TASKS_PROJECT`、`TASKS_LOCATION`、`TASKS_QUEUE` 与 `TASKS_WORKER_URL` 也保存到部署用的环境文件，下次重发服务时会继续生效。Worker URL 可填 Cloud Run 的 HTTPS 服务根地址。应用用服务账号的默认凭据入队，以现有 `WEBHOOK_SECRET` 给任务正文签名。轮换这个密钥前先排空待处理任务，防止旧签名失效。
 

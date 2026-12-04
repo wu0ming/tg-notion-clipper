@@ -37,6 +37,21 @@ class TestUtils(unittest.TestCase):
         url, note = utils.extract_url("看这里", [{"type": "text_link", "offset": 0, "length": 3, "url": "https://a.com"}])
         self.assertEqual((url, note), ("https://a.com", "看这里"))
 
+    def test_chinese_label_inside_url_entity_recovers_the_domain(self):
+        text = "😀说明 官网地址：example.org/guide"
+        label = "官网地址：example.org/guide"
+        offset = len("😀说明 ".encode("utf-16-le")) // 2
+        entities = [{"type": "url", "offset": offset, "length": len(label)}]
+        self.assertEqual(utils.extract_url(text, entities), ("https://example.org/guide", "😀说明"))
+        self.assertEqual(utils.extract_all_urls(text, entities), ["https://example.org/guide"])
+
+    def test_project_lookup_ignores_invalid_urls_without_rewriting_explicit_links(self):
+        malformed = "https://example.org：443/path"
+        self.assertEqual(utils.with_web_scheme(malformed), malformed)
+        self.assertEqual(utils.extract_project_key(malformed, "原始文字"), "")
+        self.assertEqual(utils.extract_project_key(malformed, "参见 https://github.com/team/project"),
+                         "github:team/project")
+
     def test_no_url(self):
         self.assertEqual(utils.extract_url("纯文本随手记")[0], None)
 
