@@ -170,6 +170,7 @@ class TestAlbumAndCrossSourceMerge(unittest.IsolatedAsyncioTestCase):
         manager = AsyncMock()
         manager.__aenter__.return_value = SimpleNamespace(models=SimpleNamespace(generate_content=fake_gen))
         with (patch.object(gemini, "_client", return_value=manager),
+              patch.object(gemini, "get_clip_prompt", AsyncMock(return_value=("", "default", ""))),
               patch.object(gemini, "get_categories", AsyncMock(return_value=([{"name": "技术"}], "test")))):
             res, _, _ = await gemini.analyze_content(
                 "Telegram", "相册", "", "", "PASS",

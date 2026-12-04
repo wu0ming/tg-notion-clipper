@@ -45,7 +45,9 @@ async def get_clip_prompt(*, archive_db: str = "", notion_token: str = "",
     default_db = _clean_id(env("NOTION_DB_ARCHIVE"))
     db = _clean_id(archive_db) if archive_db or notion_token else default_db
     allow_default_parent = db == default_db and (not notion_token or notion_token == env("NOTION_TOKEN"))
-    if not db and not (allow_default_parent and env("NOTION_PARENT_PAGE_ID")):
+    if not (notion_token or env("NOTION_TOKEN")) or not (
+        db or (allow_default_parent and env("NOTION_PARENT_PAGE_ID"))
+    ):
         return "", "系统默认（未配置归档位置）", ""
     key = configuration_scope(db, notion_token)
     expires, page_id = _locations.get(key, (0.0, ""))

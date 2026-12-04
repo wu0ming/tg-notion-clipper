@@ -248,6 +248,16 @@ async def find_archive_config_page(client: httpx.AsyncClient, match_title, *,
     return ""
 
 
+async def _resolve_template_page_id(client: httpx.AsyncClient, *, template_page: str = "",
+                                     archive_db: str = "", notion_token: str = "") -> str:
+    from notion_writer import _clean_id
+    explicit = _clean_id(template_page or (env("NOTION_PAGE_TEMPLATE") if not notion_token else ""))
+    return explicit or await find_archive_config_page(
+        client, _match_template_title, archive_db=archive_db, notion_token=notion_token,
+        allow_default_parent=not notion_token,
+    )
+
+
 async def _fetch_block_tree(client: httpx.AsyncClient, block_id: str, *, token: str = "", depth: int = 0) -> list[dict]:
     from notion_writer import _list_blocks
     raw_blocks = await _list_blocks(client, block_id, token=token)
@@ -282,10 +292,8 @@ async def get_template(force: bool = False, *, template_page: str | None = None,
             return previous
         try:
             client = _get_client()
-            fallback_page = _clean_id(env("NOTION_PAGE_TEMPLATE")) if not notion_token else ""
-            page_id = explicit_page or fallback_page or await find_archive_config_page(
-                client, _match_template_title, archive_db=scope_db, notion_token=notion_token,
-                allow_default_parent=not notion_token,
+            page_id = await _resolve_template_page_id(
+                client, template_page=explicit_page, archive_db=scope_db, notion_token=notion_token
             )
             if not page_id:
                 value = (None, "系统默认模板（未检测到剪藏模板页）", "")
