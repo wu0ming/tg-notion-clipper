@@ -16,6 +16,7 @@ import httpx
 from config import env, BASE_DIR
 from category_config import load_yaml_rules, F_NAME, F_DESC, F_FOCUS, F_TAGS, F_ENABLED, F_ORDER, F_SUGGESTED_TAGS, F_KEYWORDS
 from notion_writer import NOTION_API, NOTION_VERSION, _clean_id
+from prompt_config import PROMPT_PAGE_TITLE, prompt_seed_blocks
 from template_config import TEMPLATE_PAGE_NAMES, default_template_seed_blocks
 
 ENV_PATH = BASE_DIR / ".env"
@@ -153,21 +154,29 @@ def upgrade_archive_schema(client: httpx.Client, db_id: str, label: str, *, cate
     print(f"已无损补齐「{label}」字段/选项：{', '.join(patch_props.keys())}")
 
 
-def create_template_page(client: httpx.Client, parent: str, title: str = "剪藏模板") -> tuple[str, bool]:
-    """在指定父页面下创建或复用「剪藏模板」页面，返回 (页面 ID, 是否新建)。"""
+def create_config_page(client: httpx.Client, parent: str, title: str, names: tuple[str, ...],
+                       icon: str, children: list[dict]) -> tuple[str, bool]:
+    """在指定父页面下创建或复用配置页面，返回 (页面 ID, 是否新建)。"""
     pid = _clean_id(parent)
-    existing = client.get(f"{NOTION_API}/blocks/{pid}/children", params={"page_size": 100})
-    if existing.status_code < 400:
-        for block in existing.json().get("results") or []:
+    params = {"page_size": 100}
+    while True:
+        existing = client.get(f"{NOTION_API}/blocks/{pid}/children", params=params)
+        if existing.is_error:
+            sys.exit(f"检查「{title}」是否已存在失败（Notion HTTP {existing.status_code}）。请检查父页面授权。")
+        data = existing.json()
+        for block in data.get("results") or []:
             if block.get("type") == "child_page":
                 btitle = str((block.get("child_page") or {}).get("title") or "").strip()
-                if btitle in TEMPLATE_PAGE_NAMES:
+                if btitle in names:
                     return _clean_id(block["id"]), False
+        if not data.get("has_more") or not data.get("next_cursor"):
+            break
+        params["start_cursor"] = data["next_cursor"]
     resp = client.post(f"{NOTION_API}/pages", json={
         "parent": {"type": "page_id", "page_id": pid},
-        "icon": {"type": "emoji", "emoji": "📋"},
+        "icon": {"type": "emoji", "emoji": icon},
         "properties": {"title": {"title": rt(title)}},
-        "children": default_template_seed_blocks(),
+        "children": children,
     })
     if resp.status_code >= 400:
         sys.exit(f"创建「{title}」失败：{resp.status_code} {resp.text[:300]}\n"
@@ -175,12 +184,35 @@ def create_template_page(client: httpx.Client, parent: str, title: str = "剪藏
     return _clean_id(resp.json()["id"]), True
 
 
+def create_template_page(client: httpx.Client, parent: str, title: str = "剪藏模板") -> tuple[str, bool]:
+    return create_config_page(client, parent, title, TEMPLATE_PAGE_NAMES, "📋", default_template_seed_blocks())
+
+
+def setup_prompt_page(client: httpx.Client, parent: str) -> None:
+    page_id, created = create_config_page(
+        client, parent, PROMPT_PAGE_TITLE, (PROMPT_PAGE_TITLE,), "✍️", prompt_seed_blocks(),
+    )
+    print(f"{'已创建' if created else '已找到'}「{PROMPT_PAGE_TITLE}」→ https://www.notion.so/{page_id}")
+
+
 def main(with_inbox: bool = False, user_id: str = "", parent_page: str = "", upgrade: bool = False,
-         with_template: bool = False) -> None:
+         with_template: bool = False, prompt_only: bool = False) -> None:
     token = env("NOTION_TOKEN")
     if not token:
         sys.exit("请先在 .env 填写 NOTION_TOKEN")
     headers = {"Authorization": f"Bearer {token}", "Notion-Version": NOTION_VERSION, "Content-Type": "application/json"}
+    if prompt_only:
+        with httpx.Client(headers=headers, timeout=30.0) as client:
+            parent = parent_page or env("NOTION_PARENT_PAGE_ID")
+            if not parent and (archive := env("NOTION_DB_ARCHIVE")):
+                db = client.get(f"{NOTION_API}/databases/{_clean_id(archive)}")
+                db.raise_for_status()
+                parent = (db.json().get("parent") or {}).get("page_id") or ""
+            if not parent:
+                sys.exit("请用 --parent-page 指定「信息归档」页面。")
+            setup_prompt_page(client, parent)
+        return
+
     if upgrade:
         with httpx.Client(headers=headers, timeout=30.0) as client:
             if arch := env("NOTION_DB_ARCHIVE"):
@@ -211,6 +243,7 @@ def main(with_inbox: bool = False, user_id: str = "", parent_page: str = "", upg
             config_id, ds_id = create_db(client, parent, f"分类配置 ({label})", "⚙️", CONFIG_SCHEMA)
             _seed_config(client, ds_id, cats)
             tpl_id, _ = create_template_page(client, parent, f"剪藏模板 ({label})")
+            setup_prompt_page(client, parent)
             inbox_id = ""
             if with_inbox:
                 inbox_id, _ = create_db(client, parent, f"归档收件箱 ({label})", "📥", archive_schema(names))
@@ -248,15 +281,17 @@ def main(with_inbox: bool = False, user_id: str = "", parent_page: str = "", upg
             tpl_id, created = create_template_page(client, parent, "剪藏模板")
             write_env("NOTION_PAGE_TEMPLATE", tpl_id)
             print(f"{'已创建' if created else '已关联'}「剪藏模板」页面 → NOTION_PAGE_TEMPLATE={tpl_id}")
-    print("完成。在 Notion 修改「分类配置」或「剪藏模板」页面后，发 /reload 刷新。")
+        setup_prompt_page(client, parent)
+    print("完成。在 Notion 修改「分类配置」「剪藏模板」或「剪藏 Prompt」后，可发 /reload 检查。")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="创建或升级 Notion 归档总表、分类配置表与剪藏模板页面")
     parser.add_argument("--with-inbox", action="store_true", help="同时创建独立的归档收件箱")
     parser.add_argument("--with-template", action="store_true", help="配合 --upgrade 补建「剪藏模板」页面")
+    parser.add_argument("--prompt-only", action="store_true", help="只创建或复用「剪藏 Prompt」页面")
     parser.add_argument("--user-id", default="", help="为指定 Telegram 用户 ID 创建独立知识库并输出 USER_CONFIGS 片段")
     parser.add_argument("--parent-page", default="", help="覆盖父页面 ID/链接")
     parser.add_argument("--upgrade", action="store_true", help="无损补齐已有归档表的 EntityType/ProjectKey/AlbumKey 与新选项")
     args = parser.parse_args()
-    main(args.with_inbox, args.user_id, args.parent_page, args.upgrade, args.with_template)
+    main(args.with_inbox, args.user_id, args.parent_page, args.upgrade, args.with_template, args.prompt_only)

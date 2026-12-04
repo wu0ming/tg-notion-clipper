@@ -199,29 +199,26 @@ def _match_template_title(title: str) -> int:
     return 99
 
 
-async def _find_child_template_page(client: httpx.AsyncClient, parent_id: str, *, token: str = "") -> str:
-    from notion_writer import _clean_id, _request
+async def _find_child_config_page(client: httpx.AsyncClient, parent_id: str, match_title, *, token: str = "") -> str:
+    from notion_writer import _clean_id, _list_blocks
     pid = _clean_id(parent_id)
     if not pid:
         return ""
-    data = await _request(client, "GET", f"/blocks/{pid}/children", token=token, params={"page_size": 100})
     candidates: list[tuple[int, str]] = []
-    for block in data.get("results") or []:
+    for block in await _list_blocks(client, pid, token=token):
         if block.get("type") == "child_page":
             title = str((block.get("child_page") or {}).get("title") or "")
-            rank = _match_template_title(title)
+            rank = match_title(title)
             if rank < 99:
                 candidates.append((rank, _clean_id(block["id"])))
     candidates.sort(key=lambda item: item[0])
     return candidates[0][1] if candidates else ""
 
 
-async def _resolve_template_page_id(client: httpx.AsyncClient, *, template_page: str = "",
-                                     archive_db: str = "", notion_token: str = "") -> str:
+async def find_archive_config_page(client: httpx.AsyncClient, match_title, *,
+                                   archive_db: str = "", notion_token: str = "",
+                                   allow_default_parent: bool = False) -> str:
     from notion_writer import NotionError, _clean_id, _request
-    explicit = _clean_id(template_page or (env("NOTION_PAGE_TEMPLATE") if not notion_token else ""))
-    if explicit:
-        return explicit
 
     parent_candidates: list[str] = []
     errors = []
@@ -235,14 +232,14 @@ async def _resolve_template_page_id(client: httpx.AsyncClient, *, template_page:
         except (NotionError, httpx.HTTPError) as exc:
             errors.append(exc)
 
-    if not notion_token and (env_parent := env("NOTION_PARENT_PAGE_ID")):
+    if allow_default_parent and (env_parent := env("NOTION_PARENT_PAGE_ID")):
         cleaned = _clean_id(env_parent)
         if cleaned and cleaned not in parent_candidates:
             parent_candidates.append(cleaned)
 
     for pid in parent_candidates:
         try:
-            if found := await _find_child_template_page(client, pid, token=notion_token):
+            if found := await _find_child_config_page(client, pid, match_title, token=notion_token):
                 return found
         except (NotionError, httpx.HTTPError) as exc:
             errors.append(exc)
@@ -285,8 +282,10 @@ async def get_template(force: bool = False, *, template_page: str | None = None,
             return previous
         try:
             client = _get_client()
-            page_id = await _resolve_template_page_id(
-                client, template_page=explicit_page, archive_db=scope_db, notion_token=notion_token
+            fallback_page = _clean_id(env("NOTION_PAGE_TEMPLATE")) if not notion_token else ""
+            page_id = explicit_page or fallback_page or await find_archive_config_page(
+                client, _match_template_title, archive_db=scope_db, notion_token=notion_token,
+                allow_default_parent=not notion_token,
             )
             if not page_id:
                 value = (None, "系统默认模板（未检测到剪藏模板页）", "")

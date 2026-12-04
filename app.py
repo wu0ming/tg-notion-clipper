@@ -69,6 +69,7 @@ from telegram_archive import (
 )
 from telegram_source import explicit_note, forward_source
 from template_config import get_template
+from prompt_config import PROMPT_PAGE_TITLE, get_clip_prompt
 from utils import (
     URL_RE,
     clean_tags,
@@ -187,7 +188,8 @@ HELP_TEXT = (
     "🔎 查找和设置\n"
     "· /find 关键词 搜索归档 · /recent [数量] 查看最近归档（默认 5 条）\n"
     "· /stats 查看近 7 天归档和 AI 用量 · /retag <页面ID> 标签1 标签2 修改标签\n"
-    "· /categories 查看分类 · /template 查看模板 · /reload 修改 Notion 配置后，立即重新读取分类和模板\n"
+    "· /categories 查看分类 · /template 查看模板 · /reload 重新读取 Notion 配置\n"
+    "· /prompt 在私聊查看剪藏提示词状态并打开 Notion 编辑页，可自定义标题、摘要、要点和标签的写法\n"
     "· /clipkey 在私聊获取浏览器剪藏配对码 · /id 查看 Telegram 数字 ID"
 )
 
@@ -701,7 +703,7 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
             if use_local:
                 a_kwargs["local_only"] = True
             if user_ctx is not None:
-                a_kwargs.update(tenant_id=tenant_id, request_key=req_key, **cat_kwargs)
+                a_kwargs.update(tenant_id=tenant_id, request_key=req_key, archive_db=user_ctx.archive_db, **cat_kwargs)
             result, _, model = await _analyze_for_archive("single", source, title, model_content, user_note, status, **a_kwargs)
         except (StateUnavailable, AnalysisUncertain):
             raise
@@ -943,7 +945,7 @@ async def _archive_album(members: list[dict], *, user_ctx: UserContext | None = 
             if album_local:
                 a_kwargs["local_only"] = True
             if user_ctx is not None:
-                a_kwargs.update(tenant_id=tenant_id, **cat_kwargs)
+                a_kwargs.update(tenant_id=tenant_id, archive_db=user_ctx.archive_db, **cat_kwargs)
             result, _, _ = await _analyze_for_archive(str(unit.unit_index), source, title or unit.topic,
                                                      model_content, user_note, status, **a_kwargs)
         except (StateUnavailable, AnalysisUncertain):
@@ -1072,7 +1074,8 @@ async def _append_late_album_member(album_key: str, message: dict, *, user_ctx: 
             if (await _budget_status(user_ctx))[0] or local_archive_requested(own_tags):
                 a_kwargs["local_only"] = True
             if user_ctx is not None:
-                a_kwargs.update(tenant_id=tenant_id, request_key=f"tg-late:{tenant_id}:{msg_id}", **cat_kwargs)
+                a_kwargs.update(tenant_id=tenant_id, request_key=f"tg-late:{tenant_id}:{msg_id}",
+                                archive_db=user_ctx.archive_db, **cat_kwargs)
             late_res, _, _ = await _analyze_for_archive(
                 "late",
                 "Telegram",
@@ -1198,7 +1201,7 @@ async def _handle_callback_query(cb: dict) -> bool:
             result, _, model = await analyze_content(
                 clip["source"] or "Web", clip["title"], page_data["text"], "请精读深挖这篇文章并补充深度要点",
                 "PASS", url=clip["canonical_url"], force_complex=True,
-                tenant_id=ctx.user_id, config_db=ctx.config_db, notion_token=ctx.notion_token,
+                tenant_id=ctx.user_id, config_db=ctx.config_db, notion_token=ctx.notion_token, archive_db=ctx.archive_db,
             )
             url, _ = await enrich_notion_page(
                 clip["page_id"], source_type="深度精读", raw_content=result.summary,
@@ -1591,6 +1594,26 @@ async def _process_message(update: dict) -> bool:
                     archive_db=user_ctx.inbox_db, notion_token=user_ctx.notion_token,
                 )
                 lines.append(f"· 收件箱模板：{inbox_src}")
+            if message["chat"].get("type") == "private":
+                _, prompt_status, _ = await get_clip_prompt(
+                    force=True, archive_db=user_ctx.archive_db, notion_token=user_ctx.notion_token,
+                )
+                lines.append(f"· 剪藏 Prompt：{prompt_status}。发 /prompt 打开编辑页。")
+        await reply(chat_id, "\n".join(lines), message_id)
+        return True
+    if cmd == "/prompt":
+        if message["chat"].get("type") != "private":
+            await reply(chat_id, "请在与 Bot 的私聊中打开剪藏提示词配置。", message_id)
+            return True
+        _, prompt_status, page_id = await get_clip_prompt(
+            force=True, archive_db=user_ctx.archive_db, notion_token=user_ctx.notion_token,
+        )
+        lines = [f"✍️ 当前剪藏 Prompt：{prompt_status}"]
+        if page_id:
+            lines.append(f"编辑页面：https://www.notion.so/{page_id}")
+            lines.append("编辑页内的纯文本代码块。新的 AI 剪藏会读取修改，清空后恢复默认。")
+        else:
+            lines.append(f"如尚未设置，可在「信息归档」下新建「{PROMPT_PAGE_TITLE}」子页面并添加纯文本代码块。")
         await reply(chat_id, "\n".join(lines), message_id)
         return True
     if cmd == "/template":
