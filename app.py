@@ -189,7 +189,7 @@ HELP_TEXT = (
     "· /find 关键词 搜索归档 · /recent [数量] 查看最近归档（默认 5 条）\n"
     "· /stats 查看近 7 天归档和 AI 用量 · /retag <页面ID> 标签1 标签2 修改标签\n"
     "· /categories 查看分类 · /template 查看模板 · /reload 重新读取 Notion 配置\n"
-    "· /prompt 在私聊查看剪藏提示词状态并打开 Notion 编辑页，可自定义标题、摘要、要点和标签的写法\n"
+    "· /prompt 在私聊打开 Notion，可编辑主提示词和素材消息模板\n"
     "· /clipkey 在私聊获取浏览器剪藏配对码 · /id 查看 Telegram 数字 ID"
 )
 
@@ -1611,9 +1611,9 @@ async def _process_message(update: dict) -> bool:
         lines = [f"✍️ 当前剪藏 Prompt：{prompt_status}"]
         if page_id:
             lines.append(f"编辑页面：https://www.notion.so/{page_id}")
-            lines.append("编辑页内的纯文本代码块。新的 AI 剪藏会读取修改，清空后恢复默认。")
+            lines.append("可编辑「系统提示词」和「素材消息模板」两段纯文本。清空其中一段可恢复该段默认。")
         else:
-            lines.append(f"如尚未设置，可在「信息归档」下新建「{PROMPT_PAGE_TITLE}」子页面并添加纯文本代码块。")
+            lines.append(f"如尚未设置，可运行 python setup_notion.py --prompt-only 创建「{PROMPT_PAGE_TITLE}」。")
         await reply(chat_id, "\n".join(lines), message_id)
         return True
     if cmd == "/template":

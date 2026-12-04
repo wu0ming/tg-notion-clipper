@@ -79,11 +79,11 @@ The script deploys the service and configures the Telegram webhook. Send a clip 
 
 ### Customize the clipping prompt
 
-Open **剪藏 Prompt** under your Notion archive parent (**信息归档**) and edit its plain-text code block. You can set the output language and guide the title, summary, key points, and tags. For example, ask Clipper to lead with the conclusion and preserve key figures and their sources.
+Open **剪藏 Prompt** under your Notion archive parent (**信息归档**). Edit **系统提示词** to change the role, analysis task, language, and writing instructions. Edit **素材消息模板** to change how the source, text, and notes reach Gemini. Keep both headings so Clipper can find the templates. It fills the variables in double braces at runtime.
 
-The next clip analyzed from Telegram or the browser uses the updated prompt. Clear the block to restore the default. The limit is 6,000 characters. Clipper handles category options, structured output, and source constraints. Custom instructions use the regular Gemini API path, including for public links.
+The next standard AI analysis from Telegram or the browser uses the updated templates. Each has a 6,000-character limit. Clear either block to restore its default. Clipper retains category rules, source text, personal notes, media instructions, and source coverage notices, and validates the structured output. Custom instructions use the regular Gemini API path, including for public links.
 
-New setups create this page. On an existing install, run `python setup_notion.py --prompt-only` or create the child page and code block manually. This applies to new AI analysis. Existing entries and local-only clipping keep their current behavior.
+New setups create this page. On an existing install, run `python setup_notion.py --prompt-only` to add it. Older one-block pages still work as writing guidance. Web recovery, album grouping, and video moment selection use dedicated instructions.
 
 ## Source limitations
 
