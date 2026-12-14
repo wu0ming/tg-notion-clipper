@@ -20,7 +20,8 @@ import httpx
 
 from config import env
 from video_evidence import NO_MEDIA, ORDINAL, SPAN, VIDEO_COMMAND, clean_instruction, description_chapters, select_steps
-from video_render import MediaBudget, VideoLimits, download_source, embedded_subtitles, inspect_local, media_mode, render_steps
+from video_render import (MediaBudget, VideoLimits, bilibili_get, download_source, embedded_subtitles, inspect_local,
+                          media_mode, render_steps)
 from utils import build_video_step_blocks, canonical_video_id, format_timestamp
 
 log = logging.getLogger("clipper")
@@ -311,7 +312,7 @@ async def _fetch_bilibili_asset(client: httpx.AsyncClient, url: str) -> VideoAss
     cid = 0
     try:
         try:
-            resp = await client.get("https://api.bilibili.com/x/web-interface/view", params=params, headers=headers, timeout=5.0, follow_redirects=False)
+            resp = await bilibili_get(client, "https://api.bilibili.com/x/web-interface/view", params=params)
             resp.raise_for_status()
             payload = resp.json()
             if payload.get("code") != 0 or not payload.get("data"):
@@ -358,10 +359,8 @@ async def _fetch_bilibili_asset(client: httpx.AsyncClient, url: str) -> VideoAss
     asset.player_cid = cid
     if cid:
         try:
-            sub_resp = await client.get(
-                "https://api.bilibili.com/x/player/v2",
-                params={**params, "cid": cid}, headers=headers, timeout=10.0,
-            )
+            sub_resp = await bilibili_get(client, "https://api.bilibili.com/x/player/v2",
+                                          params={**params, "cid": cid}, timeout=10.0)
             if sub_resp.is_success:
                 player_data = sub_resp.json().get("data") or {}
                 asset.chapters = [

@@ -127,6 +127,83 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await download_source(c,url,"Bilibili",dest,VideoLimits(media_bytes=20),cid=33), "")
                     self.assertEqual(dest.read_bytes(), b"some video")
 
+    async def test_overseas_mirror_needs_bounded_range_chunks(self):
+        # Replays what upos-hz-mirrorakam / upos-sz-mirrorcosov answered from Cloud Run us-central1:
+        # a plain or open-ended GET is refused, a bounded Range request is served as 206.
+        body = bytes(range(256)) * 40
+        seen = []
+        def transport(req):
+            if req.url.path == "/x/player/playurl":
+                return httpx.Response(200, json={"data": {"dash": {"video": [
+                    {"height": 360, "bandwidth": 1, "baseUrl": "https://upos-hz-mirrorakam.akamaized.net/v.m4s"}]}}})
+            rng = req.headers.get("range", "")
+            seen.append(rng)
+            start, _, end = rng.removeprefix("bytes=").partition("-")
+            if not rng or not end:
+                return httpx.Response(403)
+            start, end = int(start), min(int(end), len(body) - 1)
+            return httpx.Response(206, content=body[start:end + 1],
+                                  headers={"Content-Range": f"bytes {start}-{end}/{len(body)}"})
+        with tempfile.TemporaryDirectory() as tmp, patch("video_render._CHUNK_BYTES", 4096):
+            dest = Path(tmp) / "media"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as c:
+                with patch("video_render._extractor_streams", AsyncMock(return_value=[])):
+                    url = "https://www.bilibili.com/video/BVabc"
+                    self.assertEqual(await download_source(c, url, "Bilibili", dest, VideoLimits(media_bytes=1 << 20), cid=33), "")
+                    self.assertEqual(dest.read_bytes(), body)
+                    self.assertEqual(seen, ["bytes=0-4095", "bytes=4096-8191", "bytes=8192-12287"])
+                    self.assertIn("预算", await download_source(c, url, "Bilibili", dest, VideoLimits(media_bytes=5000), cid=33))
+
+    async def test_mirror_rejecting_range_falls_back_to_plain_get(self):
+        def transport(req):
+            if req.url.path == "/x/player/playurl":
+                return httpx.Response(200, json={"data": {"dash": {"video": [
+                    {"height": 360, "bandwidth": 1, "baseUrl": "https://test.bilivideo.com/low"}]}}})
+            return httpx.Response(416) if req.headers.get("range") else httpx.Response(200, content=b"whole file")
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "media"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as c:
+                with patch("video_render._extractor_streams", AsyncMock(return_value=[])):
+                    self.assertEqual(await download_source(c, "https://www.bilibili.com/video/BVabc", "Bilibili", dest,
+                                                           VideoLimits(media_bytes=100), cid=33), "")
+            self.assertEqual(dest.read_bytes(), b"whole file")
+
+    async def test_prefers_h264_and_falls_back_to_smaller_track_over_budget(self):
+        sizes = {"/avc.m4s": b"a" * 30, "/hevc.m4s": b"h" * 12}
+        def transport(req):
+            if req.url.path == "/x/player/playurl":
+                return httpx.Response(200, json={"data": {"dash": {"video": [
+                    {"height": 360, "bandwidth": 150, "codecs": "hev1.1.6.L120.90", "baseUrl": "https://a.bilivideo.com/hevc.m4s"},
+                    {"height": 360, "bandwidth": 210, "codecs": "avc1.64001E", "baseUrl": "https://a.bilivideo.com/avc.m4s"},
+                    {"height": 480, "bandwidth": 300, "codecs": "avc1.64001F", "baseUrl": "https://a.bilivideo.com/480.m4s"}]}}})
+            return httpx.Response(200, content=sizes.get(req.url.path, b"x" * 99))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "media"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as c:
+                with patch("video_render._extractor_streams", AsyncMock(return_value=[])):
+                    url = "https://www.bilibili.com/video/BVabc"
+                    self.assertEqual(await download_source(c, url, "Bilibili", dest, VideoLimits(media_bytes=64), cid=33), "")
+                    self.assertEqual(dest.read_bytes(), sizes["/avc.m4s"])
+                    self.assertEqual(await download_source(c, url, "Bilibili", dest, VideoLimits(media_bytes=20), cid=33), "")
+                    self.assertEqual(dest.read_bytes(), sizes["/hevc.m4s"])
+                    self.assertIn("预算", await download_source(c, url, "Bilibili", dest, VideoLimits(media_bytes=8), cid=33))
+
+    async def test_bilibili_api_412_retries_once_with_visitor_cookie(self):
+        import video_render
+        calls = []
+        def transport(req):
+            calls.append((req.url.path, req.headers.get("cookie", "")))
+            if req.url.path == "/x/frontend/finger/spi":
+                return httpx.Response(200, json={"code": 0, "data": {"b_3": "B3", "b_4": "B4"}})
+            if "buvid3=B3" in req.headers.get("cookie", ""):
+                return httpx.Response(200, json={"code": 0, "data": {"title": "ok"}})
+            return httpx.Response(412, text="risk control")
+        with patch.dict(video_render._BILI_COOKIE, clear=True):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as c:
+                res = await video_render.bilibili_get(c, "https://api.bilibili.com/x/web-interface/view", params={"bvid": "BVabc"})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual([p for p, _ in calls], ["/x/web-interface/view", "/x/frontend/finger/spi", "/x/web-interface/view"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,7 @@
 ## 云端已知限制（2026-12-01 真实联测记录）
 
 - **云端不启用语音转写。** `faster-whisper` 仅是 `video_local.py` 本机命令行工具的可选依赖（见 `requirements-local-asr.txt`），默认云端镜像（`Dockerfile`）不安装该依赖、不打包模型权重，`deploy.ps1` 也不设置 `VIDEO_ASR_MODEL`。这是刻意的资源取舍：个人免费额度下，1 vCPU / 1 GiB 的 Cloud Run 实例叠加语音转写容易导致内存不足、CPU 排队和超时风险上升。无字幕、无法引用章节、也没有画面文字时，云端请求会停在 `PARTIAL`/`FALLBACK`，仅保留来源与指令，不会自动转写语音；需要语音转写时改用本机 `video_local.py --model ...`（见下文"在电脑上处理本地视频"）。
+- **2026-12-14 已定位并修复视频流问题。** 在 us-central1、asia-east1、asia-northeast1 三地用 Cloud Run 任务实测：元数据、`playurl` 和 `yt-dlp` 都能拿到直链，失败发生在下载。海外镜像（`upos-sz-mirrorcosov.bilivideo.com` 返回 567，`upos-hz-mirrorakam.akamaized.net` 返回 403）拒绝不带 `Range` 的整段 GET，只接受有界的分段请求。`download_source` 现在按 4 MiB 分段下载，镜像拒绝 `Range` 时再退回整段 GET。同时优先选 H.264 轨道：1 vCPU 上抽帧 6:44 的 360p 视频，H.264 用 8 秒，HEVC 用 15 秒，后者超过 OCR 抽帧的 12 秒上限。超出下载预算时退回更小的轨道。B 站接口返回 412 时，会取访客 Cookie（`buvid3`）重试一次。修复后在 us-central1 用真实链接复测：README 指令自动定位 03:05、03:18、03:32、03:51，生成 4 张截图和 4 段短片，用时 29.7 秒；给出时间码的指令用时 9.9 秒。412 重试只有单元测试覆盖，当天没有复现到 412。下面是修复前的记录。
 - **B 站视频流在 Cloud Run us-central1 不总是可读。** 2026-12-01 用同一条真实短链（`BV1zT421i7NG`）对已部署的候选版本（修订 `tg-notion-clipper-00016-nxl`）做过两次真实 Telegram webhook 请求：
   - 第一次：B 站公开元数据接口（`api.bilibili.com/x/web-interface/view`）与播放页兜底均失败（`HTTPStatusError`），状态降级为 `FALLBACK`。
   - 第二次（约 1.5 小时后）：元数据获取成功（拿到标题），但官方 `playurl` 接口与 `yt-dlp` 均未返回可用的候选视频流，`download_source` 正常返回"来源暂未提供可读取的低清直链"，状态为 `PARTIAL`。

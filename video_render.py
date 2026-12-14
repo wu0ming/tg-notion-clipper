@@ -5,6 +5,7 @@ import asyncio
 from dataclasses import dataclass
 import importlib.util
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -18,6 +19,9 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from video_evidence import CLIP, FRAME, GIF, NO_MEDIA, clean_instruction
+
+log = logging.getLogger("clipper")
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 
 def _integer(key: str, default: int, low: int, high: int) -> int:
@@ -203,25 +207,66 @@ def _cdn_url(url: str, platform: str) -> bool:
         return False
 
 
+def _decode_cost(codec: str) -> int:
+    # On one Cloud Run vCPU, ffmpeg sampled a 6:44 360p track in 8 s as H.264 and 15 s as HEVC.
+    # Caption OCR allows 12 s for that step, so H.264 goes first at the same height.
+    return 0 if codec.startswith("avc") else 1
+
+
+_BILI_COOKIE: dict[str, str] = {}
+
+
+async def _refresh_bilibili_cookie(client: httpx.AsyncClient) -> None:
+    """Ask Bilibili for a visitor buvid pair, as its web player does before calling the API."""
+    try:
+        res = await client.get("https://api.bilibili.com/x/frontend/finger/spi", timeout=5,
+                               headers={"User-Agent": BROWSER_UA, "Referer": "https://www.bilibili.com/"})
+        data = (res.json().get("data") or {}) if res.is_success else {}
+        if data.get("b_3"):
+            _BILI_COOKIE.update(buvid3=str(data["b_3"]), buvid4=str(data.get("b_4") or ""), b_nut=str(int(time.time())))
+    except (httpx.HTTPError, ValueError, AttributeError):
+        pass
+
+
+async def bilibili_get(client: httpx.AsyncClient, url: str, *, params: dict | None = None,
+                       timeout: float = 5.0) -> httpx.Response:
+    """GET a Bilibili API with browser headers; retry once with a visitor cookie after a 412 risk-control reply."""
+    for attempt in range(2):
+        headers = {"User-Agent": BROWSER_UA, "Referer": "https://www.bilibili.com/"}
+        if _BILI_COOKIE:
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in _BILI_COOKIE.items())
+        res = await client.get(url, params=params, headers=headers, timeout=timeout, follow_redirects=False)
+        if res.status_code != 412 or attempt:
+            return res
+        log.warning("B站接口返回 412，换访客 Cookie 重试：path=%s", urlsplit(url).path)
+        _BILI_COOKIE.clear()
+        await _refresh_bilibili_cookie(client)
+        if not _BILI_COOKIE:
+            return res
+    return res
+
+
 async def _dashed_streams(client, url, cid, audio_only):
     vid = urlsplit(url).path.rstrip("/").split("/")[-1]
     if not cid or not re.fullmatch(r"BV[0-9A-Za-z]+|av[0-9]+", vid):
         return []
     params = {"bvid": vid} if vid.startswith("BV") else {"aid": vid[2:]}
     params.update(cid=str(cid), qn="16", fnval="16")
-    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}
     try:
-        res = await client.get("https://api.bilibili.com/x/player/playurl", params=params, headers=headers,
-                               timeout=5, follow_redirects=False)
+        res = await bilibili_get(client, "https://api.bilibili.com/x/player/playurl", params=params)
         res.raise_for_status()
         dash = (res.json().get("data") or {}).get("dash") or {}
         tracks = dash.get("audio" if audio_only else "video") or []
         tracks = [t for t in tracks if audio_only or 0 < int(t.get("height") or 0) <= 480]
         if not tracks:
             return []
-        preferred = min(tracks, key=lambda t: int(t.get("bandwidth") or 10**12))
-        return [preferred.get("baseUrl") or preferred.get("base_url"),
-                *(preferred.get("backupUrl") or preferred.get("backup_url") or [])][:4]
+        tracks.sort(key=lambda t: (int(t.get("height") or 0), _decode_cost(str(t.get("codecs") or "")),
+                                   int(t.get("bandwidth") or 10**12)))
+        urls = []
+        for track in tracks[:2]:
+            urls += [track.get("baseUrl") or track.get("base_url"),
+                     *(track.get("backupUrl") or track.get("backup_url") or [])][:2]
+        return urls
     except (ValueError, TypeError, httpx.HTTPError):
         return []
 
@@ -250,7 +295,7 @@ async def _extractor_streams(url, audio_only):
         usable = [f for f in formats if f.get("protocol") == "https" and
                   (f.get("vcodec") == "none" and f.get("acodec") != "none" if audio_only else
                    f.get("vcodec") != "none" and 0 < (f.get("height") or 0) <= 480)]
-        usable.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 100_000))
+        usable.sort(key=lambda f: (f.get("height") or 0, _decode_cost(str(f.get("vcodec") or "")), f.get("tbr") or 100_000))
         return [f["url"] for f in usable[:4] if f.get("url")]
     except (TypeError, ValueError, KeyError):
         return []
@@ -272,6 +317,8 @@ async def download_source(client: httpx.AsyncClient, video_url: str, platform: s
         if source.scheme != "https" or source.hostname not in allowed or source.username or source.password or source.port not in (None, 443):
             return "视频来源地址无法识别。"
         meter = budget or MediaBudget()
+        failures: list[str] = []
+        over_budget = False
         async with asyncio.timeout(45):
             tried = set()
             for provider in ("extractor", "official"):
@@ -287,38 +334,97 @@ async def download_source(client: httpx.AsyncClient, video_url: str, platform: s
                     tried.add(stream)
                     if not stream or not _cdn_url(stream, platform):
                         continue
-                    remaining = limits.media_bytes - meter.used
-                    if remaining <= 0:
-                        return "源媒体超出本次下载预算，保留时间码。"
-                    # Stream with an independent byte counter. Several Bilibili CDN mirrors
-                    # reject a Range header even for byte zero.
-                    headers = {"Accept-Encoding": "identity", "User-Agent": "Mozilla/5.0",
+                    if limits.media_bytes - meter.used <= 0:
+                        return _BUDGET_NOTE
+                    headers = {"Accept-Encoding": "identity", "User-Agent": BROWSER_UA,
                                "Referer": "https://www.bilibili.com/" if platform == "Bilibili" else video_url}
                     try:
-                        for _ in range(3):
-                            async with client.stream("GET", stream, headers=headers, follow_redirects=False, timeout=8) as r:
-                                if r.is_redirect:
-                                    stream = urljoin(stream, r.headers.get("location", ""))
-                                    if not _cdn_url(stream, platform):
-                                        break
-                                    continue
-                                r.raise_for_status()
-                                length = r.headers.get("content-length", "")
-                                if length.isdigit() and int(length) > remaining:
-                                    return "源媒体超出本次下载预算，保留时间码。"
-                                written = 0
-                                with path.open("wb") as out:
-                                    async for chunk in r.aiter_bytes(chunk_size=32 * 1024):
-                                        meter.used += len(chunk)
-                                        if meter.used > limits.media_bytes:
-                                            return "源媒体超出本次下载预算，保留时间码。"
-                                        out.write(chunk)
-                                        written += len(chunk)
-                                if written and (not length.isdigit() or written == int(length)):
-                                    return ""
-                                break
-                    except httpx.HTTPError:
+                        result = await _download_stream(client, stream, platform, headers, path, limits, meter)
+                    except httpx.HTTPStatusError as exc:
+                        failures.append(f"{urlsplit(stream).hostname}:{exc.response.status_code}")
                         continue
+                    except httpx.HTTPError as exc:
+                        failures.append(f"{urlsplit(stream).hostname}:{type(exc).__name__}")
+                        continue
+                    if result == _TOO_BIG:
+                        over_budget = True
+                        continue
+                    if result is not None:
+                        return result
+                    failures.append(f"{urlsplit(stream).hostname}:incomplete")
     except (OSError, httpx.HTTPError, TimeoutError, ValueError):
         return "媒体来源暂时不可用或处理超时，保留时间码。"
+    if over_budget:
+        return _BUDGET_NOTE
+    if failures:
+        log.warning("视频直链均未下载成功：platform=%s failures=%s", platform, ",".join(failures[:8]))
     return "来源暂未提供可读取的低清直链。"
+
+
+_BUDGET_NOTE = "源媒体超出本次下载预算，保留时间码。"
+_TOO_BIG = "too_big"  # declared size exceeds the budget before any byte is read: try a smaller track
+_CHUNK_BYTES = 4 * 1024 * 1024
+_CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
+
+
+async def _download_stream(client: httpx.AsyncClient, stream: str, platform: str, headers: dict,
+                           path: Path, limits: VideoLimits, meter: MediaBudget) -> str | None:
+    """Fetch one CDN address in bounded Range chunks.
+
+    Overseas Bilibili mirrors (upos-sz-mirrorcosov, upos-hz-mirrorakam) answer a plain GET
+    with 567/403 but serve bounded ``Range`` requests, which is what the web player sends.
+    A mirror that rejects Range at byte zero gets one plain GET instead. Returns "" when
+    the file is complete, the budget note when it would overflow, None to try the next address.
+    """
+    offset, total, use_range = 0, None, True
+    with path.open("wb") as out:
+        while True:
+            request_headers = dict(headers)
+            if use_range:
+                request_headers["Range"] = f"bytes={offset}-{offset + _CHUNK_BYTES - 1}"
+            response = None
+            for _ in range(3):
+                candidate = await client.send(client.build_request("GET", stream, headers=request_headers, timeout=8),
+                                              stream=True, follow_redirects=False)
+                if not candidate.is_redirect:
+                    response = candidate
+                    break
+                await candidate.aclose()
+                stream = urljoin(stream, candidate.headers.get("location", ""))
+                if not _cdn_url(stream, platform):
+                    return None
+            if response is None:
+                return None
+            try:
+                if use_range and offset == 0 and response.status_code not in (200, 206):
+                    use_range = False
+                    continue
+                response.raise_for_status()
+                partial = response.status_code == 206
+                if partial:
+                    match = _CONTENT_RANGE.fullmatch(response.headers.get("content-range", ""))
+                    if not match or int(match[1]) != offset:
+                        return None
+                    total = int(match[3])
+                elif offset:
+                    return None
+                else:
+                    length = response.headers.get("content-length", "")
+                    total = int(length) if length.isdigit() else None
+                if total is not None and total - offset > limits.media_bytes - meter.used:
+                    return _TOO_BIG if offset == 0 else _BUDGET_NOTE
+                start = offset
+                async for chunk in response.aiter_bytes(chunk_size=32 * 1024):
+                    meter.used += len(chunk)
+                    if meter.used > limits.media_bytes:
+                        return _BUDGET_NOTE
+                    out.write(chunk)
+                    offset += len(chunk)
+            finally:
+                await response.aclose()
+            if not partial:
+                return "" if offset and (total is None or offset == total) else None
+            if offset >= total:
+                return ""
+            if offset == start:
+                return None
