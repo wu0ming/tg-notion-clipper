@@ -248,17 +248,38 @@ def _github_identity_from_url(url: str) -> str:
     return ""
 
 
+_GITHUB_NON_REPO_OWNERS = {
+    "about", "apps", "collections", "customer-stories", "enterprise", "events", "explore", "features", "join",
+    "login", "marketplace", "new", "notifications", "orgs", "pricing", "readme", "security", "settings", "signup",
+    "site", "sponsors", "topics", "trending", "user-attachments",
+}
+
+
+def _github_repo_root(url: str) -> str:
+    """github:owner/repo for a deep link inside a repository (blob, tree, actions, wiki ...)."""
+    try:
+        parsed = urlparse(normalize_url(url))
+    except ValueError:
+        return ""
+    parts = [p for p in parsed.path.split("/") if p]
+    if (parsed.hostname or "").lower() != "github.com" or len(parts) < 3 or parts[0].lower() in _GITHUB_NON_REPO_OWNERS:
+        return ""
+    return f"github:{parts[0].lower()}/{parts[1].lower().removesuffix('.git')}"
+
+
 def extract_project_key(url: str, text: str = "", source_type: str = "") -> str:
     """提取强关联项目标识（如 github:owner/repo），避免把偶然提及的列表误合为一篇。"""
     if direct := _github_identity_from_url(url):
         return direct
     if source_type in {"GitHub"}:
         return ""
-    # 非 GitHub 来源（如 X 推文、随手记、网页介绍单一开源项目）仅当正文中唯一指向一个 GitHub 仓库根地址时才关联
+    # 非 GitHub 来源（如 X 推文、随手记、网页介绍单一开源项目）仅当正文中的 GitHub 链接全部指向同一个仓库时才关联。
+    # 仓库内的文件、Actions 等深链接也算这个仓库（PyPI 正文常只留 LICENSE、CHANGELOG 链接）；
+    # Issue/PR/Release 这类具体条目仍单独计数，正文同时提到条目和仓库时不关联。
     candidates = extract_all_urls(text)
     gh_ids = []
     for cand in candidates:
-        if ident := _github_identity_from_url(cand):
+        if ident := _github_identity_from_url(cand) or _github_repo_root(cand):
             gh_ids.append(ident)
     unique = list(dict.fromkeys(gh_ids))
     if len(unique) == 1 and "#" not in unique[0]:

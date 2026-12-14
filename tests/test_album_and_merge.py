@@ -192,6 +192,18 @@ class TestAlbumAndCrossSourceMerge(unittest.IsolatedAsyncioTestCase):
             extract_project_key("https://example.com/list", "对比 https://github.com/a/one 和 https://github.com/b/two", "Web"),
             "",
         )
+        # PyPI pages fetched with main-content extraction keep only deep links into the repository.
+        pypi = ("[BSD licensed](https://github.com/encode/httpx/blob/master/LICENSE.md) "
+                "[Full changelog](https://github.com/encode/httpx/blob/master/CHANGELOG.md) "
+                "[![Build](https://github.com/encode/httpx/actions)](https://github.com/encode/httpx/actions)")
+        self.assertEqual(extract_project_key("https://pypi.org/project/httpx/", pypi, "Web"), "github:encode/httpx")
+        self.assertEqual(extract_project_key(
+            "https://example.com/post", "见 https://github.com/a/one/blob/main/x.py 与 https://github.com/b/two/tree/main", "Web"), "")
+        self.assertEqual(extract_project_key(
+            "https://x.com/u/status/2", "https://github.com/a/one 和 https://github.com/a/one/issues/7", "X"), "")
+        self.assertEqual(extract_project_key(
+            "https://example.com/p", "https://github.com/user-attachments/assets/abc https://github.com/a/one", "Web"),
+            "github:a/one")
 
     async def test_cross_source_open_science_x_and_github_merge_into_one_page(self):
         pages: dict[str, dict] = {}
