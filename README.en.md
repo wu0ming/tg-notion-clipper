@@ -17,7 +17,7 @@
 2. Clipper extracts the available text. Gemini uses your Notion rules to file it under Open-Source Tools and add tags.
 3. Open the Notion page from the bot’s reply to see the summary, tags, source link, and available original text. Your own note appears separately.
 
-Edit categories or the clipping template in Notion, then send `/reload` to apply the changes to future clips.
+Edit your categories, clipping template, or clipping prompt in Notion to control filing rules, page layout, and how AI summaries are written.
 
 ## Quick setup and deployment
 
@@ -38,7 +38,7 @@ python -m venv .venv
 # macOS / Linux: source .venv/bin/activate
 python -m pip install -r requirements.txt
 
-# Initialize your Notion archive, category config, and clipping template
+# Initialize your Notion archive, category config, clipping template, and clipping prompt
 python setup_notion.py
 
 # Send one message to your bot first, then run the allowlist setup (or set your numeric ID manually in .env)
@@ -68,11 +68,22 @@ The script deploys the service and configures the Telegram webhook. Send a clip 
 
 ### Useful Telegram commands
 
-- `/reload` — Refresh settings after editing your Notion category config or clipping template.
+- `/prompt` — Check your clipping prompt and open its Notion editor in a private chat with the bot.
+- `/reload` — Refresh categories and templates. In a private chat, it also checks the clipping prompt.
 - `/categories` — View your currently active categories.
+- `/template` — View your clipping template.
 - `/recent` — List recently archived items.
 - `/find <keyword>` — Search your saved archive.
 - `/clipkey` — Generate or retrieve a pairing code for the browser userscript.
+- `/help` — View help. With the queue enabled, use `/queue <task-id>` to check progress and follow the receipt's `/retryclip <task-id>` instructions to resume a failed clip.
+
+### Customize the clipping prompt
+
+Open **剪藏 Prompt** under your Notion archive parent (**信息归档**). Edit **系统提示词** to change the role, analysis task, language, and writing instructions. Edit **素材消息模板** to change how the source, text, and notes reach Gemini. Keep both headings so Clipper can find the templates. It fills the variables in double braces at runtime.
+
+The next standard AI analysis from Telegram or the browser uses the updated templates. Each has a 6,000-character limit. Clear either block to restore its default. Clipper retains category rules, source text, personal notes, media instructions, and source coverage notices, and validates the structured output. Custom instructions use the regular Gemini API path, including for public links.
+
+New setups create this page. On an existing install, run `python setup_notion.py --prompt-only` to add it. Older one-block pages still work as writing guidance. Web recovery, album grouping, and video moment selection use dedicated instructions.
 
 ## Source limitations
 

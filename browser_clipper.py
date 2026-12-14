@@ -108,7 +108,8 @@ async def archive_browser_clip(clip: BrowserClip, *, user_id: int | None = None)
     status = "PASS"
     analyze_kwargs = {}
     if ctx is not None:
-        analyze_kwargs = {"tenant_id": tenant_id, "config_db": ctx.config_db, "notion_token": ctx.notion_token}
+        analyze_kwargs = {"tenant_id": tenant_id, "config_db": ctx.config_db, "notion_token": ctx.notion_token,
+                          "archive_db": ctx.archive_db}
     try:
         result, _, _ = await analyze_content("浏览器剪藏", clip.title, clip.markdown, clip.annotation, status,
                                               input_type="Text", url=clip.url, **analyze_kwargs)

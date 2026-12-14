@@ -210,7 +210,7 @@ class TestMultiUserV25AndV30(unittest.IsolatedAsyncioTestCase):
         # 超过 100 blocks 自动分片 + 租户预算停机策略
         store = ClipStore(self.db_path)
         store.log_usage(tenant_id=111, request_key="cost-1", model="gemini-3.8-flash", estimated_cost_usd=0.02)
-        over, msg = app._budget_status(config.resolve_user_context(111))
+        over, msg = await app._budget_status(config.resolve_user_context(111))
         self.assertTrue(over)
         self.assertIn("已达上限", msg)
 

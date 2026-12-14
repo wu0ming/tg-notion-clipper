@@ -214,6 +214,12 @@ class ClipStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_jobs_status_run ON clip_jobs(status, next_run_at);
 
+                CREATE TABLE IF NOT EXISTS telegram_archive_state (
+                    task_key TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    payload TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS video_cache (
                     cache_key TEXT PRIMARY KEY,
                     payload_json TEXT NOT NULL,
@@ -584,7 +590,7 @@ class ClipStore:
             return res.rowcount == 1
 
     def fail_job(self, job_id: str, error: str, *, retryable: bool = True,
-                 attempt: int | None = None) -> str:
+                 attempt: int | None = None, retry_at: float = 0) -> str:
         now = time.time()
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -597,7 +603,7 @@ class ClipStore:
                 delay = min(60.0, float(2 ** row["attempts"]))
                 conn.execute(
                     "UPDATE clip_jobs SET status='retry', next_run_at=?, error=?, updated_at=? WHERE job_id=?",
-                    (now + delay, error[:500], now, job_id),
+                    (max(now + delay, retry_at), error[:500], now, job_id),
                 )
                 return "retry"
             conn.execute(

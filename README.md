@@ -17,7 +17,7 @@
 2. Clipper 提取可用正文。Gemini 参考你在 Notion 中定义的规则，归到「开源工具」，并添加标签。
 3. 打开 Bot 回执中的 Notion 页面，即可查看摘要、标签、来源和可用原文。自己的批注单独显示，方便回看。
 
-在 Notion 编辑分类或剪藏模板，给 Bot 发 `/reload` 即可刷新。之后的收藏会按新规则整理。
+在 Notion 编辑分类、剪藏模板或剪藏 Prompt，即可调整归类规则、页面布局和 AI 摘要的写法。
 
 ## 快速配置与部署
 
@@ -38,7 +38,7 @@ python -m venv .venv
 # macOS / Linux：source .venv/bin/activate
 python -m pip install -r requirements.txt
 
-# 初始化 Notion 归档页面、分类配置与剪藏模板
+# 初始化 Notion 归档页面、分类配置、剪藏模板与剪藏 Prompt
 python setup_notion.py
 
 # 先给你的 Bot 发送一条消息，再运行脚本配置白名单（也可在 .env 中手工设置数字 ID）
@@ -68,11 +68,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy.ps1
 
 ### 常用 Telegram 命令
 
-- `/reload` 用于刷新在 Notion 中编辑过的分类和模板。
+- `/prompt` 在与 Bot 的私聊中查看当前提示词状态，并打开 Notion 编辑页。
+- `/reload` 用于刷新 Notion 分类和模板，在私聊中也会检查剪藏 Prompt。
 - `/categories` 用于查看当前生效的分类配置。
+- `/template` 用于查看当前剪藏模板。
 - `/recent` 用于查看最近保存的归档条目。
 - `/find <关键词>` 用于检索已有归档内容。
 - `/clipkey` 用于获取桌面浏览器脚本配对码。
+- `/help` 用于查看帮助。启用任务队列后，也可用 `/queue <任务编号>` 查进度，并按回执提示用 `/retryclip <任务编号>` 恢复失败任务。
+
+### 自定义剪藏 Prompt
+
+在「信息归档」下打开「剪藏 Prompt」。编辑「系统提示词」可调整角色、分析任务、输出语言和写作方式。编辑「素材消息模板」可调整正文、批注和其他素材信息传给模型的方式。请保留两个标题，程序会在运行时替换双花括号里的变量。
+
+下一次 Telegram 或浏览器剪藏进行通用 AI 分析时会读取修改。每段最多 6,000 字符，清空一段即恢复该段默认。程序保留分类规则、正文、用户批注、原文覆盖提醒和媒体说明，并校验结构化输出。自定义提示词随内容进入普通 Gemini API 路径，即使素材是公开链接。
+
+首次配置会创建该页面。已有归档可运行 `python setup_notion.py --prompt-only` 补建完整模板。旧版只有一个代码块的页面仍可加载写作规则。网页补抓、相册分组和视频片段定位使用各自的专用指令。
 
 ## 来源限制
 

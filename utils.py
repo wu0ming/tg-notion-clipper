@@ -21,6 +21,7 @@ TRUNCATED_GITHUB_RE = re.compile(
     r"((?:https?://)?(?:www\.)?github\.com/[A-Za-z0-9-]+/)([A-Za-z0-9_.-]+?)(?:…|\.{3})$", re.IGNORECASE,
 )
 BARE_WEB_RE = re.compile(r"^(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+(?:[/:?#]|$)")
+CJK_URL_LABEL_RE = re.compile(r"[\u3400-\u9fff][\u3400-\u9fffA-Za-z0-9 \t]{0,31}")
 
 ENTITY_TYPES = (
     "技术开源",
@@ -51,6 +52,14 @@ def _utf16_slice(text: str, offset: int, length: int) -> str:
 def with_web_scheme(url: str) -> str:
     """Telegram 的 url 实体可能只有域名和路径。保留其他协议给路由校验。"""
     url = url.strip()
+    label, colon, target = url.partition("：")
+    target = target.strip()
+    # Telegram can mark a Chinese label and the following domain as one URL.
+    # Do not rewrite a colon inside an otherwise explicit URL.
+    if colon and CJK_URL_LABEL_RE.fullmatch(label.strip()) and BARE_WEB_RE.match(target) and not any(
+        char.isspace() for char in target
+    ):
+        url = target
     return f"https://{url}" if BARE_WEB_RE.match(url) else url
 
 
@@ -218,7 +227,12 @@ def canonical_video_id(url: str) -> str:
 
 
 def _github_identity_from_url(url: str) -> str:
-    parsed = urlparse(normalize_url(url))
+    if not url:
+        return ""
+    try:
+        parsed = urlparse(normalize_url(url))
+    except ValueError:
+        return ""
     if (parsed.hostname or "").lower() != "github.com":
         return ""
     parts = [p for p in parsed.path.split("/") if p]
@@ -244,11 +258,7 @@ def extract_project_key(url: str, text: str = "", source_type: str = "") -> str:
     candidates = extract_all_urls(text)
     gh_ids = []
     for cand in candidates:
-        try:
-            ident = _github_identity_from_url(cand)
-        except ValueError:
-            continue
-        if ident:
+        if ident := _github_identity_from_url(cand):
             gh_ids.append(ident)
     unique = list(dict.fromkeys(gh_ids))
     if len(unique) == 1 and "#" not in unique[0]:
@@ -440,9 +450,14 @@ def build_video_step_blocks(steps: list[dict], image_upload_ids: dict[int, str] 
             }})
         clip_idx = step.get("clip_index")
         if clip_upload_ids and clip_idx in clip_upload_ids:
-            blocks.append({"object": "block", "type": "video", "video": {
+            gif = step.get("clip_mime") == "image/gif"
+            block_type = "image" if gif else "video"
+            label = "动图" if gif else "短片"
+            if seconds := step.get("clip_seconds"):
+                label += f"（{seconds} 秒）"
+            blocks.append({"object": "block", "type": block_type, block_type: {
                 "type": "file_upload", "file_upload": {"id": clip_upload_ids[clip_idx]},
-                "caption": rich_text(f"动作短片 · {format_timestamp(step.get('clip_sec', start_s or 0))}"),
+                "caption": rich_text(f"{label} · {format_timestamp(step.get('clip_sec', start_s or 0))}"),
             }})
     return blocks
 

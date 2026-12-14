@@ -96,8 +96,7 @@ async def prepare_video(request: VideoRequest, client: httpx.AsyncClient, catego
         note = "视频信息或时间范围无效"
     except Exception as exc:
         note = f"视频暂时无法处理（{type(exc).__name__}）"
-        log.warning("prepare_video 异常降级：url=%s instruction=%s exc=%s",
-                    request.url, request.instruction, type(exc).__name__)
+        log.warning("prepare_video 异常降级：exc=%s", type(exc).__name__)
     title = request.supplied_title() or "视频定位待处理"
     asset = video_pipeline.VideoAsset(
         source_type="Telegram" if request.media else detect_source(request.url), canonical_id="",
@@ -127,9 +126,11 @@ async def evidence_blocks(request: VideoRequest, output: dict, token: str) -> tu
             if idx not in referenced:
                 continue
             try:
-                ids[idx] = await upload_file(notion_client(), (data, mime, f"{kind}-{sec}s.{extension}"), token=token)
+                ext = "gif" if mime == "image/gif" else extension
+                ids[idx] = await upload_file(notion_client(), (data, mime, f"{kind}-{sec}s.{ext}"), token=token)
             except Exception as exc:
-                warnings.append(f"{format_timestamp(sec)} {label}未上传（{type(exc).__name__}）")
+                name = "动图" if mime == "image/gif" else label
+                warnings.append(f"{format_timestamp(sec)} {name}未上传（{type(exc).__name__}）")
         uploads[kind] = ids
     blocks.extend(build_video_step_blocks(output["steps"], uploads["frames"], uploads["clips"]))
     return blocks, warnings
