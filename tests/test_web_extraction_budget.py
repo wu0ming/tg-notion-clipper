@@ -87,6 +87,18 @@ class TestWebExtractionBudget(unittest.IsolatedAsyncioTestCase):
                   self.assertRaisesRegex(ValueError, "超过 1000 tokens 上限")):
                 await router.fetch_via_jina(client, self.url)
 
+    async def test_channel_refusal_reason_reaches_the_receipt(self):
+        def handle(request):
+            return httpx.Response(200, json={"results": [], "failed_results": [{"url": self.url, "error": "timeout"}]})
+
+        direct = AsyncMock(return_value=("直连标题", "完整正文" * 100))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            with (patch.object(router, "_CHAIN_ORDER", [("Tavily", router.fetch_via_tavily), ("直连", None)]),
+                  patch.object(router, "fetch_direct_html", direct),
+                  patch.dict(os.environ, {"TAVILY_API_KEY": "test", "DEFUDDLE_ENABLED": ""})):
+                _, _, source, notes = await router.fetch_generic_chain(client, self.url)
+        self.assertEqual((source, notes), ("直连", ["Tavily失败：未返回内容：timeout"]))
+
     async def test_jina_over_budget_response_falls_back_to_direct(self):
         direct = AsyncMock(return_value=("直连标题", "完整正文" * 100))
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(422))) as client:

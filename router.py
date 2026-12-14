@@ -86,6 +86,10 @@ class UnsafeURL(ValueError):
     pass
 
 
+class ChannelRefused(ValueError):
+    """A reading service answered with a reason written by this module; the reason is safe to show."""
+
+
 def _public_address(value: str) -> bool:
     address = ipaddress.ip_address(value)
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
@@ -165,6 +169,8 @@ async def _read_bounded(response: httpx.Response) -> bytes:
 def _failure(exc: Exception) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
         return f"HTTP {exc.response.status_code}"
+    if isinstance(exc, ChannelRefused):
+        return str(exc)[:160]
     return type(exc).__name__
 
 
@@ -232,7 +238,7 @@ async def fetch_via_jina(client: httpx.AsyncClient, url: str, timeout: float = 3
             if response.status_code == 409:
                 await response.aread()
                 if "BudgetExceeded" in response.text:
-                    raise ValueError(f"Jina 单页超过 {headers.get('X-Token-Budget')} tokens 上限")
+                    raise ChannelRefused(f"单页超过 {headers.get('X-Token-Budget')} tokens 上限")
             response.raise_for_status()
             body = await _read_bounded(response)
             title, content = parse_jina_output(body.decode(response.encoding or "utf-8", errors="replace"))
@@ -281,7 +287,7 @@ async def fetch_via_tavily(client: httpx.AsyncClient, url: str, timeout: float =
     if not results:
         failed = payload.get("failed_results") or []
         err = failed[0].get("error", "") if failed else ""
-        raise ValueError(f"Tavily 未返回内容{('：' + err) if err else ''}")
+        raise ChannelRefused(f"未返回内容{('：' + str(err)[:120]) if err else ''}")
     r = results[0]
     text = (r.get("raw_content") or r.get("text") or "").strip()
     title = (r.get("title") or "").strip()
