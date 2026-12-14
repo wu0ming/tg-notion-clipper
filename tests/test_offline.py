@@ -120,8 +120,12 @@ class TestCategories(unittest.TestCase):
             self.assertNotIn(",", n)
         model = response_model(names)
         parsed = model.model_validate_json(
-            '{"title":"t","category":"%s","tags":["a"],"summary":"s","key_points":["k"]}' % names[1])
+            '{"title":"t","category":"%s","tags":["a"],"summary":"s","key_points":["k"],"entity_details":[]}' % names[1])
         self.assertEqual(parsed.category.value, names[1])
+        # A reply that still omits entity_details is read by the loose parser, without another model call.
+        from gemini_processor import _loose_analysis
+        self.assertEqual(_loose_analysis('{"title":"t","category":"c","tags":[],"summary":"s","key_points":[]}',
+                                         False).entity_details, [])
         with self.assertRaises(Exception):
             model.model_validate_json('{"title":"t","category":"不存在","tags":[],"summary":"s","key_points":[]}')
         self.assertEqual(match_category(cats, "乱写")["name"], names[0])

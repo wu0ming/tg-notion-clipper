@@ -139,6 +139,19 @@ class TestVideoAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertIn("结构化模板 · 行业研报/政策法规", rendered)
         self.assertIn("【发布机构与时间】欧盟委员会 2026", rendered)
         self.assertIn("【业务影响】未提及", rendered)  # 缺失字段显式标注未提及，不编造
+        # Live results hold EntityField models; the renderer must read them too.
+        result = gemini.AnalysisResult.model_validate({
+            "title": "t", "category": "c", "tags": [], "summary": "s", "key_points": [],
+            "entity_type": "技术开源", "entity_details": [{"label": "定位", "value": "下载工具"}]})
+        rendered = json.dumps(build_entity_sections(result.entity_type, result.entity_details), ensure_ascii=False)
+        self.assertIn("【定位】下载工具", rendered)
+    def test_prompt_lists_entity_fields_and_schema_requires_details(self):
+        schema = gemini.response_model(("技术",)).model_json_schema()
+        self.assertIn("entity_details", schema["required"])
+        system, _ = gemini._prompt_parts([{"name": "技术"}], "Web", "标题", "正文", "", "PASS", input_type="Link",
+                                         suggested_tags=[], user_hashtags=[], extended=False)
+        self.assertIn("行业研报/政策法规（发布机构与时间、适用主体与范围", system)
+        self.assertIn("技术开源（定位、特性与场景", system)
 
     def test_jina_local_token_budget_enforcement(self):
         long_text = "开头内容" + ("中间正文" * 2000) + "结尾结论"

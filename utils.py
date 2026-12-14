@@ -375,6 +375,8 @@ def build_entity_sections(entity_type: str, entity_details: dict | list | None) 
                 details_map[str(k).strip()] = str(v).strip()
     elif isinstance(entity_details, list):
         for item in entity_details:
+            if hasattr(item, "model_dump"):
+                item = item.model_dump()  # AnalysisResult carries EntityField models, not dicts
             if isinstance(item, dict):
                 label = str(item.get("label") or item.get("key") or "").strip()
                 value = str(item.get("value") or "").strip()
