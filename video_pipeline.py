@@ -19,8 +19,8 @@ import xml.etree.ElementTree as ET
 import httpx
 
 from config import env
-from video_evidence import SPAN, clean_instruction, description_chapters, select_steps
-from video_render import MediaBudget, VideoLimits, download_source, inspect_local, media_mode, render_steps
+from video_evidence import NO_MEDIA, ORDINAL, SPAN, VIDEO_COMMAND, clean_instruction, description_chapters, select_steps
+from video_render import MediaBudget, VideoLimits, download_source, embedded_subtitles, inspect_local, media_mode, render_steps
 from utils import build_video_step_blocks, canonical_video_id, format_timestamp
 
 log = logging.getLogger("clipper")
@@ -113,8 +113,11 @@ class VideoAsset:
 
 
 def classify_video_intent(user_note: str = "", *, is_direct_file: bool = False) -> str:
-    note = clean_instruction(user_note)
-    if VISUAL_STEPS_RE.search(note):
+    note = NO_MEDIA.sub(" ", clean_instruction(user_note))
+    if re.search(r"(?:只要|只需|仅需|只做|仅做)(?:简单|文字|普通)?(?:摘要|总结|概括)", note):
+        return "deep_summary" if is_direct_file else "standard_summary"
+    if (VIDEO_COMMAND.match(user_note.strip()) or ORDINAL.search(note) or SPAN.search(note)
+            or VISUAL_STEPS_RE.search(note) or re.search(r"时间点|截屏|截取|mp4", note, re.I)):
         return "visual_steps"
     if is_direct_file or DEEP_VIDEO_RE.search(note):
         return "deep_summary"
@@ -349,8 +352,7 @@ async def _fetch_bilibili_asset(client: httpx.AsyncClient, url: str) -> VideoAss
         asset.access_status = "FALLBACK"
         asset.note = f"B站信息获取失败：{type(exc).__name__}"
         status = getattr(getattr(exc, "response", None), "status_code", None)
-        log.warning("B站视频信息获取失败：url=%s vid=%s exc=%s status=%s",
-                    url, vid, type(exc).__name__, status)
+        log.warning("B站视频信息获取失败：vid=%s exc=%s status=%s", vid, type(exc).__name__, status)
         return asset
 
     asset.player_cid = cid
@@ -572,12 +574,16 @@ def _package(asset, selection, categories, user_note, frames, clips, media_note)
         if asset.url:
             step["timestamp_url"] = timestamp_link(asset.url, step["start_sec"])
     reasons = [n for n in (asset.note, selection.note, media_note) if n]
-    status = ("PASS" if not selection.note and not media_note else "PARTIAL") if steps else (
+    if any(s.get("clip_seconds") and s.get("end_sec") and
+           s["end_sec"] - s["start_sec"] > s["clip_seconds"] for s in steps):
+        reasons.append("标题标注来源区间，附件为该区间内的短预览。")
+    status = ("PASS" if not selection.note and not media_note and asset.access_status != "FALLBACK" else "PARTIAL") if steps else (
         "PARTIAL" if asset.title or asset.access_status != "FALLBACK" else "FALLBACK")
+    clip_label = "段动图" if clips and clips[0][2] == "image/gif" else "段短片"
     return {
         "asset": asset, "result": AnalysisResult(
             title=(asset.title or "视频动作归档")[:80], category=category["name"], tags=["视频教程"],
-            summary=(f"根据指令找到 {len(steps)} 个有时间依据的位置，提取 {len(frames)} 张截图、{len(clips)} 段短片。"
+            summary=(f"根据指令找到 {len(steps)} 个有时间依据的位置，提取 {len(frames)} 张截图、{len(clips)} {clip_label}。"
                      if steps else "已保存来源和归档要求，等待可验证的时间定位。"),
             key_points=[f"[{format_timestamp(s['start_sec'])}] {s['title']}" for s in steps],
             extracted_text="\n".join(s["explanation"] for s in steps), entity_type="视频教程/访谈",
@@ -621,10 +627,12 @@ async def analyze_instruction_video(client: httpx.AsyncClient, url: str, user_no
     if mode == "timestamps":
         return _package(asset, selection, categories, user_note, frames, clips, "")
     ocr_enabled = env("VIDEO_OCR_ENABLED", "true").casefold() not in {"false", "0", "off"}
-    if not selection.steps and (SPAN.search(user_note) or (not ocr_enabled and not env("VIDEO_ASR_MODEL"))):
+    if not selection.steps and (SPAN.search(clean_instruction(user_note)) or (not ocr_enabled and not env("VIDEO_ASR_MODEL"))):
         return _package(asset, selection, categories, user_note, frames, clips, "")
     if not can_download:
-        return _package(asset, selection, categories, user_note, frames, clips, "片长未知或超过媒体处理上限，已保留来源。")
+        reason = (f"片长 {asset.duration_sec} 秒，超过媒体处理上限 {limits.duration} 秒。"
+                  if asset.duration_sec > limits.duration else "未能读取视频信息或片长，可将视频文件直接发给机器人并附上要求。")
+        return _package(asset, selection, categories, user_note, frames, clips, reason)
     if selection.steps and mode == "frames" and asset.source_type == "YouTube":
         targets = [s["start_sec"] for s in selection.steps]
         frames, note = await extract_link_keyframes(asset.url, targets, asset.duration_sec)
@@ -639,7 +647,7 @@ async def analyze_instruction_video(client: httpx.AsyncClient, url: str, user_no
         budget = MediaBudget()
         media_note = await download_source(client, asset.url, asset.source_type, path, limits, cid=asset.player_cid, budget=budget)
         if media_note:
-            notes.append(media_note)
+            notes.append(media_note + " 可直接发送视频文件并附上相同要求。")
         if not selection.steps and not media_note and ocr_enabled:
             found, note = await _screen_evidence(path, asset, user_note, limits)
             if found:
@@ -673,7 +681,8 @@ async def analyze_local_instruction_video(video_bytes: bytes, filename: str, dur
     selection = select_steps(user_note, [], [], asset.duration_sec, limits.max_steps)
     frames, clips, notes = [], [], []
     mode = media_mode(user_note)
-    if mode == "timestamps" and (selection.steps or not video_bytes):
+    explicit = SPAN.search(clean_instruction(user_note))
+    if mode == "timestamps" and (explicit or not video_bytes):
         return _package(asset, selection, categories, user_note, frames, clips, "")
     if not video_bytes or len(video_bytes) > limits.media_bytes:
         notes.append("视频数据超出本次处理条件，已保留原始附件信息。")
@@ -684,11 +693,21 @@ async def analyze_local_instruction_video(video_bytes: bytes, filename: str, dur
             duration, asset.chapters = await asyncio.to_thread(inspect_local, path)
             asset.duration_sec = duration or asset.duration_sec
             selection = select_steps(user_note, [], asset.chapters, asset.duration_sec, limits.max_steps, source_title=asset.title)
-            if mode == "timestamps":
+            if explicit and not selection.steps:
                 return _package(asset, selection, categories, user_note, frames, clips, "")
             if not 0 < asset.duration_sec <= limits.duration:
-                return _package(asset, selection, categories, user_note, frames, clips, "片长未知或超过媒体处理上限。")
-            if not selection.steps:
+                reason = (f"片长 {asset.duration_sec} 秒，超过媒体处理上限 {limits.duration} 秒。"
+                          if asset.duration_sec else "无法读取本地视频片长，已保留来源。")
+                return _package(asset, selection, categories, user_note, frames, clips, reason)
+            if not explicit:
+                asset.transcript_segments = await asyncio.to_thread(embedded_subtitles, path, asset.duration_sec)
+                if asset.transcript_segments:
+                    selection = select_steps(user_note, asset.transcript_segments, asset.chapters,
+                                             asset.duration_sec, limits.max_steps,
+                                             caption_source="内嵌字幕", source_title=asset.title)
+            if mode == "timestamps":
+                return _package(asset, selection, categories, user_note, frames, clips, "")
+            if not selection.steps and env("VIDEO_OCR_ENABLED", "true").casefold() not in {"false", "0", "off"}:
                 found, note = await _screen_evidence(path, asset, user_note, limits)
                 if found:
                     selection = found

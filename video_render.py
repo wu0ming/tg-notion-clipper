@@ -17,6 +17,8 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from video_evidence import CLIP, FRAME, GIF, NO_MEDIA, clean_instruction
+
 
 def _integer(key: str, default: int, low: int, high: int) -> int:
     try:
@@ -49,9 +51,17 @@ def media_mode(note: str) -> str:
     mode = os.environ.get("VIDEO_ARCHIVE_MEDIA", "auto").lower().strip()
     if mode in {"frames", "clips", "timestamps"}:
         return mode
-    if any(word in note for word in ("只要时间", "仅时间", "仅需时间", "不用截图", "不要截图")) and not any(word in note for word in ("短视频", "动图", "短片")):
+    note = clean_instruction(note).lower()
+    positive = NO_MEDIA.sub(" ", note)
+    if re.search(r"(?:只要|仅要|仅需|只需|仅|只保留|只记录)\s*(?:时间|时间戳|时间码)", positive):
         return "timestamps"
-    return "clips" if any(word in note.lower() for word in ("动图", "短视频", "片段", "短片", "gif", "mp4", "clip")) else "frames"
+    no_frame = any(re.search(FRAME, match[0]) for match in NO_MEDIA.finditer(note))
+    if re.search(GIF, positive):
+        return "gif_only" if no_frame or not re.search(FRAME, positive) else "gifs"
+    no_clip = any(re.search(CLIP, match[0]) for match in NO_MEDIA.finditer(note))
+    if not no_clip and re.search(CLIP, positive) and not re.search(r"(?:只要|只需|仅需|仅保留)截图", positive):
+        return "clip_only" if no_frame or re.search(rf"(?:只要|只需|仅需|只保留){CLIP}", positive) else "clips"
+    return "timestamps" if no_frame else "frames"
 
 
 def render_steps(path: Path, steps: list[dict], mode: str, limits: VideoLimits):
@@ -63,23 +73,30 @@ def render_steps(path: Path, steps: list[dict], mode: str, limits: VideoLimits):
     if not ffmpeg:
         return frames, clips, "运行环境未安装 yt-dlp 或 ffmpeg，已保留时间依据。"
     deadline = time.monotonic() + limits.render_seconds
+    gif = mode in {"gifs", "gif_only"}
+    want_frame = mode not in {"gif_only", "clip_only"}
+    want_clip = mode != "frames"
+    kinds = (["frame"] if want_frame else []) + (["clip"] if want_clip else [])
     with tempfile.TemporaryDirectory() as tmp:
         for i, step in enumerate(steps[:limits.max_steps]):
             start = max(0, int(step["start_sec"]))
             end = step.get("end_sec")
             length = min(limits.clip_seconds, max(1, end - start)) if end is not None else limits.clip_seconds
+            if "preview_limit_sec" in step:
+                length = min(length, max(1, step["preview_limit_sec"] - start))
             sec = start + min(1, (length - 1) // 2)
             clip_start = start
             if "preview_sec" in step:
                 sec = max(start, int(step["preview_sec"]))
                 clip_start = max(start, sec - 1)
                 length = min(length, max(1, int(step["preview_limit_sec"]) - clip_start))
-            for kind in (("frame", "clip") if mode == "clips" else ("frame",)):
+            for kind in kinds:
                 remaining = deadline - time.monotonic()
                 if remaining < 0.1:
                     return frames, clips, "媒体处理已到设定时限，剩余位置保留原片时间。"
                 is_frame = kind == "frame"
-                out = Path(tmp) / (f"{i}.jpg" if is_frame else f"{i}.mp4")
+                ext = "jpg" if is_frame else "gif" if gif else "mp4"
+                out = Path(tmp) / f"{i}.{ext}"
                 at = sec if is_frame else clip_start
                 size = 384_000 if is_frame else 1_500_000
                 command = [
@@ -90,6 +107,8 @@ def render_steps(path: Path, steps: list[dict], mode: str, limits: VideoLimits):
                 ]
                 if is_frame:
                     command += ["-frames:v", "1", "-vf", "scale='min(640,iw)':-2", "-q:v", "5"]
+                elif gif:
+                    command += ["-t", str(length), "-vf", "fps=6,scale='min(320,iw)':-2", "-loop", "0"]
                 else:
                     command += ["-t", str(length), "-vf", "fps=8,scale='trunc(min(480,iw)/2)*2':-2",
                                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
@@ -107,14 +126,54 @@ def render_steps(path: Path, steps: list[dict], mode: str, limits: VideoLimits):
                     frames.append((sec, out.read_bytes(), "image/jpeg"))
                 else:
                     step.update(clip_index=len(clips), clip_sec=clip_start, clip_seconds=length)
-                    clips.append((clip_start, out.read_bytes(), "video/mp4"))
-    ok = len(frames) == len(steps) and (mode != "clips" or len(clips) == len(steps))
+                    step["clip_mime"] = "image/gif" if gif else "video/mp4"
+                    clips.append((clip_start, out.read_bytes(), step["clip_mime"]))
+    ok = (not want_frame or len(frames) == len(steps)) and (not want_clip or len(clips) == len(steps))
     return frames, clips, "" if ok else "部分素材未能解码，已保留对应的来源时间。"
+
+
+def embedded_subtitles(path: Path, duration: int) -> list[dict]:
+    """Read a bounded text subtitle track before spending CPU on OCR or ASR."""
+    try:
+        import pysubs2
+    except ImportError:
+        return []
+    if not (ffmpeg := shutil.which("ffmpeg")):
+        return []
+    cap = 1024 * 1024
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "captions.srt"
+            subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-threads", "1",
+                            "-protocol_whitelist", "file,pipe", "-format_whitelist",
+                            "mov,matroska,webm,avi,flv,mpegts,asf,ogg", "-i", str(path),
+                            "-map", "0:s:0", "-t", str(duration), "-c:s", "srt", "-fs", str(cap), str(out)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6, check=True)
+            if not 0 < out.stat().st_size < cap:
+                return []
+            subs = pysubs2.load(str(out), encoding="utf-8-sig", format_="srt")
+            return [{"start_sec": s.start / 1000, "end_sec": s.end / 1000,
+                     "text": " ".join(s.plaintext.splitlines()).strip()[:500]}
+                    for s in subs[:12000] if 0 <= s.start < s.end and s.plaintext.strip()]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
 
 
 def inspect_local(path: Path) -> tuple[int, list[dict]]:
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
+        # Some portable Windows distributions include only the FFmpeg executable.
+        if ffmpeg := shutil.which("ffmpeg"):
+            try:
+                info = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-protocol_whitelist", "file,pipe",
+                                       "-format_whitelist", "mov,matroska,webm,avi,flv,mpegts,asf,ogg",
+                                       "-i", str(path)], capture_output=True, timeout=4)
+                match = re.search(rb"(?m)^  Duration: (\d+):(\d+):(\d+)\.(\d+),", info.stderr)
+                if match:
+                    h, m, s, fraction = map(int, match.groups())
+                    return h * 3600 + m * 60 + s + bool(fraction), []
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
         return 0, []
     try:
         probe = subprocess.run([ffprobe, "-v", "error", "-probesize", "1000000", "-analyzeduration", "1000000",

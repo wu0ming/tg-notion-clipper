@@ -113,7 +113,7 @@ async def enqueue(update_id: int, body: bytes, *, dispatch_at: float = 0) -> boo
 
 
 def _should_queue(update: dict) -> bool:
-    # Keep commands and explicit notes on replies interactive.
+    # Commands are interactive except real /video jobs, which may need OCR and rendering.
     message = update.get("message") or update.get("edited_message") or {}
     user_id = (message.get("from") or {}).get("id")
     if type(user_id) is not int or resolve_user_context(user_id) is None:
@@ -122,6 +122,10 @@ def _should_queue(update: dict) -> bool:
         return False
     text = (message.get("text") or message.get("caption") or "").strip()
     if not forward_source(message):
+        if text.startswith("/") and text.split()[0].split("@")[0].lower() == "/video":
+            from video_archive_writer import requested_video
+            entities = message.get("entities") or message.get("caption_entities") or []
+            return requested_video(text, entities, message, extract_media(message)) is not None
         if text.startswith("/") or (message.get("reply_to_message") and message.get("text") and explicit_note(text) is not None):
             return False
     return bool(text or extract_media(message))
