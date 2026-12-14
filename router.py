@@ -195,7 +195,7 @@ async def resolve_short_url(client: httpx.AsyncClient, url: str) -> str:
 
 
 def _apply_jina_token_budget(body: str, budget_str: str) -> str:
-    """Jina 服务侧 X-Token-Budget 之外的本地二次字符上限校验（头尾保留结构与结论）。"""
+    """送模型前的本地字符上限（头尾保留结构与结论）；Jina 的 X-Token-Budget 只管单页扣费上限。"""
     if not re.fullmatch(r"[1-9][0-9]{2,5}", budget_str or ""):
         return body
     max_chars = int(budget_str) * 4
@@ -207,21 +207,32 @@ def _apply_jina_token_budget(body: str, budget_str: str) -> str:
     return body[:head] + marker + (body[-tail:] if tail else "")
 
 
+JINA_DEFAULT_PAGE_TOKENS = "50000"
+
+
 async def fetch_via_jina(client: httpx.AsyncClient, url: str, timeout: float = 30.0, *,
                          preserve_layout: bool = False, retain_images: str | None = None) -> tuple[str, str]:
     image_mode = retain_images or env("JINA_RETAIN_IMAGES") or "all"
     headers = {"User-Agent": DEFAULT_UA, "X-Respond-With": "markdown", "X-Retain-Images": image_mode}
+    # Two different limits. Jina's X-Token-Budget is a spend ceiling: a page over it is refused
+    # with 409 BudgetExceededError and nothing is returned. JINA_TOKEN_BUDGET is the model-input
+    # budget and is applied locally after the page arrives, so a long page is trimmed, not lost.
     budget = env("JINA_TOKEN_BUDGET")
     if not preserve_layout:
         headers["X-Remove-Selector"] = JINA_REMOVE_SELECTORS
-        if re.fullmatch(r"[1-9][0-9]{2,5}", budget):
-            headers["X-Token-Budget"] = budget
+        page_cap = env("JINA_MAX_PAGE_TOKENS") or JINA_DEFAULT_PAGE_TOKENS
+        if re.fullmatch(r"[1-9][0-9]{2,6}", page_cap):
+            headers["X-Token-Budget"] = page_cap
     key = env("JINA_API_KEY")
     if key:
         headers["Authorization"] = f"Bearer {key}"
     async with asyncio.timeout(timeout):
         async with client.stream("GET", f"https://r.jina.ai/{url}", headers=headers, timeout=timeout,
                                  follow_redirects=False) as response:
+            if response.status_code == 409:
+                await response.aread()
+                if "BudgetExceeded" in response.text:
+                    raise ValueError(f"Jina 单页超过 {headers.get('X-Token-Budget')} tokens 上限")
             response.raise_for_status()
             body = await _read_bounded(response)
             title, content = parse_jina_output(body.decode(response.encoding or "utf-8", errors="replace"))
@@ -324,7 +335,8 @@ def _parse_defuddle(html_text: str, url: str) -> tuple[str, str]:
     environment = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR") if key in os.environ}
     result = subprocess.run(
         ["node", str(DEFUDDLE_SCRIPT)], input=json.dumps({"url": url, "html": html_text}, ensure_ascii=False),
-        capture_output=True, check=True, encoding="utf-8", timeout=6, env=environment,
+        # A 756 KB Wikipedia table page took 5.2 s locally; 6 s left no headroom.
+        capture_output=True, check=True, encoding="utf-8", timeout=12, env=environment,
     )
     data = json.loads(result.stdout)
     return data["title"], data["content"]

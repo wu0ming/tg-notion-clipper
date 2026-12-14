@@ -62,11 +62,30 @@ class TestWebExtractionBudget(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await router.fetch_via_jina(client, self.url), ("样例", source))
                 self.assertEqual(await router.fetch_via_jina(client, self.url, preserve_layout=True), ("样例", source))
         generic, preserved = (item.headers for item in captured)
-        self.assertEqual(generic["x-token-budget"], "6000")
+        # The model-input budget is not Jina's spend cap: sending 6000 made Jina refuse long pages.
+        self.assertEqual(generic["x-token-budget"], router.JINA_DEFAULT_PAGE_TOKENS)
         self.assertIn("nav", generic["x-remove-selector"])
         self.assertEqual(generic["x-retain-images"], "all")
         self.assertNotIn("x-remove-selector", preserved)
         self.assertNotIn("x-token-budget", preserved)
+
+    async def test_long_jina_page_is_trimmed_locally_and_spend_cap_is_reported(self):
+        long_text = "开头" + "正文" * 20000 + "结论"
+
+        def handle(request):
+            if request.headers["x-token-budget"] == "1000":
+                return httpx.Response(409, json={"code": 409, "name": "BudgetExceededError",
+                                                 "message": "Token budget (1000) exceeded"})
+            return httpx.Response(200, text=f"Title: 长文\n\nMarkdown Content:\n{long_text}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            with patch.dict(os.environ, {"JINA_TOKEN_BUDGET": "6000", "JINA_MAX_PAGE_TOKENS": ""}):
+                _, content = await router.fetch_via_jina(client, self.url)
+            self.assertLessEqual(len(content), 24000)
+            self.assertTrue(content.startswith("开头") and content.endswith("结论"))
+            with (patch.dict(os.environ, {"JINA_MAX_PAGE_TOKENS": "1000"}),
+                  self.assertRaisesRegex(ValueError, "超过 1000 tokens 上限")):
+                await router.fetch_via_jina(client, self.url)
 
     async def test_jina_over_budget_response_falls_back_to_direct(self):
         direct = AsyncMock(return_value=("直连标题", "完整正文" * 100))
