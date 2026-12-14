@@ -8,7 +8,14 @@ import unicodedata
 CLOCK = r"(?<![\d:])(?:\d{1,2}:)?\d{1,3}:[0-5]\d(?![\d:])"
 SPAN = re.compile(rf"(?P<start>{CLOCK})(?:\s*(?:[-–—~～至到]|to)\s*(?P<end>{CLOCK}))?", re.I)
 NUMBER = r"[一二两三四五六七八九十\d]+"
-ORDINAL = re.compile(rf"(?:第\s*{NUMBER}\s*(?:个|种|组|项|套)?\s*(?:动作|步|式|招|组|项)|(?:动作|步骤|练习|exercise|step)\s*[#第]?\s*{NUMBER}(?!\d))", re.I)
+ORDINAL = re.compile(rf"(?:第\s*{NUMBER}\s*(?:个|种|组|项|套)?\s*(?:动作|步骤|练习|步|式|招|组|项)|(?:动作|步骤|练习|exercise|step)\s*[#第]?\s*{NUMBER}(?!\d))", re.I)
+ORDINAL_LIST = re.compile(rf"第\s*{NUMBER}(?:\s*[、,，和与及]\s*第?\s*{NUMBER})+\s*(?:个|种|组)?\s*(?:动作|步骤|练习|步)")
+VIDEO_COMMAND = re.compile(r"^/video(?:@\w+)?(?:\s+|$)", re.I)
+FRAME = r"(?:截图|截屏|关键帧|图片|screenshots?|keyframes?)"
+CLIP = r"(?:短视频|短片|片段|视频剪辑|mp4|clips?)"
+GIF = r"(?:动图|gif)"
+MEDIA = rf"(?:{FRAME}|{CLIP}|{GIF})"
+NO_MEDIA = re.compile(rf"(?:不要|不用|无需|不需要|不留|不带|不生成|不附)(?:再)?(?:生成|保存|附上|保留|提供)?\s*{MEDIA}(?:\s*[和与及、或+]\s*{MEDIA})*", re.I)
 COUNT = re.compile(rf"({NUMBER})\s*(?:个|组|种|项|套)?\s*(?:关键|主要)?(?:动作|练习|步骤|片段)")
 POSTURE = re.compile(r"(?:站姿|站立|坐姿|仰卧|俯卧|侧卧|跪姿|宽距|窄距|弓步|单腿|双腿)(?:保持)?[^，。！？]{0,7}(?:勾脚|抬腿|屈膝|伸膝|屈伸|双脚悬空|蹲起|深蹲|提踵|抬髋|划船|推举|平举|屈肘|伸肘|开合|转体|侧屈)")
 NON_ACTION = re.compile(r"^(?:片头|片尾|结尾|开场|介绍|简介|目录|前言|总结|引言|热身前|intro|outro|overview)(?:$|[\s:：])", re.I)
@@ -29,7 +36,13 @@ class Selection:
 
 
 def clean_instruction(note: str) -> str:
-    return re.sub(r"https?://\S+", " ", SHARE.sub(" ", note or "")).strip()
+    text = re.sub(r"https?://\S+", " ", SHARE.sub(" ", note or "")).strip()
+    text = VIDEO_COMMAND.sub("", unicodedata.normalize("NFKC", text))
+    text = re.sub(r"^(?:视频剪藏|剪藏指令|指令)\s*:\s*", "", text)
+    text = re.sub(r"(\d{1,3})分([0-5]?\d)秒", lambda m: f"{m[1]}:{int(m[2]):02}", text)
+    def second_span(m):
+        return "-".join(f"{int(n)//60:02}:{int(n)%60:02}" for n in m.groups())
+    return re.sub(r"(?<![\d:])第?(\d{1,4})\s*秒?\s*(?:[-–—~至到]|to)\s*第?(\d{1,4})\s*秒", second_span, text)
 
 
 def seconds(clock: str) -> int:
@@ -81,12 +94,19 @@ def _targets(note: str) -> list[str]:
     quoted = re.findall(r'[「“"‘『](.{1,60}?)[」”"’』]', note)
     if quoted:
         return [_compact(q) for q in quoted if _compact(q)]
+    note = ORDINAL.sub(" ", ORDINAL_LIST.sub(" ", NO_MEDIA.sub(" ", note)))
     note = re.sub(r"#[\w]+", "", note)
+    note = re.sub(
+        rf"(?:每个|每段|每项|各自|分别|各)?(?:都)?(?:留|给|要|生成|配|截|带|附|加|保存|保留)?"
+        rf"(?:上)?(?:一[个段张份])?\s*(?:{MEDIA}|时间戳|时间码|时间点|演示时间|起止时间|动作名称|名称|注意事项|讲解)",
+        " ", note, flags=re.I,
+    )
+    note = re.sub(r"可直接播放|标明|标注|原作者|示范|演示|只需|仅需|仅要|并且|按时间顺序|按顺序|拆分|列出|提炼|分解", " ", note)
     notes = re.split(r"[，,；;。！!\n]", note)
     targets = []
     for clause in notes:
         # Delivery instructions in their own clause do not describe the target.
-        if re.match(r"^(?:最好|优先|附上|配上|并附|记得|输出|要求|同时|每段|带上)", clause.strip()):
+        if re.match(r"^(?:最好|优先|附上|配上|并附|记得|输出|要求|同时|每段|每个|每项|带上)", clause.strip()):
             continue
         clause = re.sub(rf"(?:第\s*)?{NUMBER}\s*(?:个|组|种|项|套)?(?=(?:关键|主要)?(?:动作|练习|步骤|片段))", "", clause)
         clause = re.sub(r"(?:并|然后)?(?:附|配|带)(?:上)?(?:截图|动图|短视频|图文|讲解).*", "", clause)
@@ -98,17 +118,22 @@ def _targets(note: str) -> list[str]:
     return list(dict.fromkeys(targets))
 
 
+def number_value(s: str) -> int:
+    if s.isascii() and s.isdigit():
+        return int(s[:4])
+    return dict(zip("一二三四五六七八九十两", (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2))).get(s, -1)
+
+
 def _count(note: str) -> int:
     match = COUNT.search(note)
     if not match or note[max(match.start() - 1, 0):match.start()] == "第":
         return 0
-    value = match[1]
-    return int(value[:3]) if value.isascii() and value.isdigit() else dict(zip("一二三四五六七八九十两", (1,2,3,4,5,6,7,8,9,10,2))).get(value, 0)
+    return max(0, number_value(match[1]))
 
 
 def select_steps(note: str, segments: list[dict], chapters: list[dict], duration: int, limit: int,
                  *, caption_source: str = "字幕", source_title: str = "") -> Selection:
-    note = unicodedata.normalize("NFKC", clean_instruction(note))
+    note = clean_instruction(note)
     limit = min(8, max(1, limit))
     def step(start, end, text, source):
         return {"start_sec": start, "end_sec": end, "title": text[:72],
@@ -116,19 +141,26 @@ def select_steps(note: str, segments: list[dict], chapters: list[dict], duration
 
     spans = list(SPAN.finditer(note))
     if spans:
-        found, skipped = [], 0
+        found, skipped, clipped = [], 0, False
         for m in spans:
             start = seconds(m["start"])
             end = seconds(m["end"]) if m["end"] else None
             if (duration and start >= duration) or (end is not None and end <= start):
                 skipped += 1
                 continue
-            if end is not None and duration:
-                end = min(end, duration)
+            if end is not None and duration and end > duration:
+                clipped = True
+                end = duration
             if any(s["start_sec"] == start for s in found):
                 continue
-            found.append(step(start, end, f"指定位置 {m[0]}", "用户时间码"))
+            item = step(start, end, f"指定位置 {m[0]}", "用户时间码")
+            if duration:
+                item["preview_limit_sec"] = duration
+            found.append(item)
+        found.sort(key=lambda s: s["start_sec"])
         msg = "部分时间码超出片长或顺序无效。" if skipped else ""
+        if clipped:
+            msg += "结束时间已截至片尾。"
         if len(found) > limit:
             msg += f"按本次上限保留前 {limit} 个位置。"
         return Selection(found[:limit], msg)
@@ -136,19 +168,17 @@ def select_steps(note: str, segments: list[dict], chapters: list[dict], duration
     targets = _targets(note)
     require_demonstration = bool(re.search(r"动作|演示|示范|练习", note) and
                                  not re.search(r"提到|提及|说到|警告|错误|不该|不要做|避免", note))
-    count = _count(note)
+    ordinals = {number_value(n) for pattern in (ORDINAL_LIST, ORDINAL)
+                for match in pattern.finditer(note) for n in re.findall(NUMBER, match[0])}
+    count = len(ordinals) if ordinals else _count(note)
     # A count explicitly repeated in the source title scopes a request for its numbered
     # exercises. Every returned position still needs its own on-screen/subtitle evidence.
     scoped_topic = False
     if count and targets and _count(source_title) == count and all(t in _compact(source_title) for t in targets):
         scoped_topic = True
         targets = []
-    ordinal_target = re.search(rf"第\s*({NUMBER})\s*(?:个|种|组)?\s*(?:动作|步骤|练习)", note)
-    ordinal_num = ordinal_target[1] if ordinal_target else None
-    digit_words = dict(zip("一二三四五六七八九十", range(1, 11)))
-    def number_value(s):
-        return int(s) if s.isascii() and s.isdigit() else digit_words.get(s, -1)
     rows = []
+    context_rows, boundaries = [], set()
     for source, items in (("章节", chapters), (caption_source, segments)):
         for item in items[:12000]:
             text = str(item.get("title") or item.get("text") or "").strip()
@@ -163,17 +193,21 @@ def select_steps(note: str, segments: list[dict], chapters: list[dict], duration
                 end = min(end, duration) if duration else end
                 end = end if end > start else None
             compact = _compact(text)
+            if source != "章节":
+                context_rows.append((start, text))
+            action = ORDINAL.search(text)
+            if action or source == "章节" or item.get("kind") == "action_title":
+                boundaries.add(start)
             terms = [t for t in targets if _matched_phrase(t, compact)]
             if require_demonstration and terms:
                 if all(evidence_conflicts(t, text) for t in terms):
                     continue
-            action = ORDINAL.search(text)
             named = bool(item.get("kind") == "action_title" or (source != "画面文字（OCR）" and POSTURE.search(compact)))
             if not action and source != "章节" and not named and not targets:
                 continue
-            if ordinal_num:
+            if ordinals:
                 index = re.search(NUMBER, action[0]) if action else None
-                if not index or number_value(index[0]) != number_value(ordinal_num):
+                if not index or number_value(index[0]) not in ordinals:
                     continue
             if targets and not terms:
                 continue
@@ -204,6 +238,37 @@ def select_steps(note: str, segments: list[dict], chapters: list[dict], duration
     else:
         message = ""
     selected = found[:min(count, limit) if count else limit]
+    if ordinals - seen_ordinals:
+        message += "未找到明确编号：" + "、".join(map(str, sorted(ordinals - seen_ordinals))) + "。"
+    if len(targets) > 1:
+        unmatched = [term for term in targets if not any(_matched_phrase(term, _compact(s["title"])) for s in selected)]
+        if unmatched:
+            message += "未定位：" + "、".join(unmatched)[:100] + "。"
+    context_rows.sort()
+    for s in selected:
+        start = s["start_sec"]
+        stop = min((t for t in boundaries if t > start), default=duration or start + 15)
+        s["preview_limit_sec"] = stop
+        if caption_source == "画面文字（OCR）":
+            continue
+        # Never borrow explanations or warnings from the next step.
+        if s["evidence_source"] == "章节" and s["end_sec"]:
+            stop = min(stop, s["end_sec"])
+        seen = {_compact(s["title"])}
+        lines, warnings = [], []
+        for t, text in context_rows:
+            if t >= min(stop, start + 15):
+                break
+            if t < start or _compact(text) in seen:
+                continue
+            seen.add(_compact(text))
+            bucket = warnings if NEGATION.search(text) or "注意" in text else lines
+            if len(bucket) < 3:
+                bucket.append(f"{t//60:02}:{t%60:02} · {text[:160]}")
+        if lines:
+            s["explanation"] += f"\n{caption_source}原文\n" + "\n".join(lines)
+        if warnings:
+            s["precautions"] = "\n".join(warnings)
     if caption_source == "画面文字（OCR）":
         for s in selected:
             if s["evidence_source"] != caption_source:
@@ -215,6 +280,7 @@ def select_steps(note: str, segments: list[dict], chapters: list[dict], duration
             observed = []
             seen = {_compact(s["title"])}
             next_anchor = min((r["start_sec"] for r in found if r["start_sec"] > start), default=duration or start + 17)
+            next_anchor = min(next_anchor, s["preview_limit_sec"])
             context = [r for r in segments if start < r["start_sec"] < min(next_anchor, start + 17)]
             nearby = [r for r in context if r["start_sec"] <= start + 9]
             for r in nearby:

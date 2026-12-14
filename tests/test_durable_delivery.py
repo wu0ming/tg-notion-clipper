@@ -5,6 +5,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -150,7 +151,7 @@ class TestLocalDelivery(unittest.IsolatedAsyncioTestCase):
             finally:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn:
                 self.assertEqual(conn.execute("SELECT status,payload_json FROM clip_jobs").fetchall(), [("done", "{}")])
 
     async def test_expired_lease_reclaimed_stale_completion_fenced(self):

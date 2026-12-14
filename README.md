@@ -85,6 +85,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy.ps1
 
 素材能获取且有可核对的时间依据时，短片会作为视频块写入 Notion 正文。
 
+也可以直接回复原消息 `/video 只要第2和第4个动作，附截图和短片`。支持指定时间范围、只留时间戳或生成 GIF，详见[视频剪藏示例与复测](docs/VIDEO_ARCHIVE.md)。
+
 ## 文档与许可
 
 - [Telegram 收件与恢复](docs/TELEGRAM_DELIVERY.md)

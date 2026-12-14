@@ -440,9 +440,14 @@ def build_video_step_blocks(steps: list[dict], image_upload_ids: dict[int, str] 
             }})
         clip_idx = step.get("clip_index")
         if clip_upload_ids and clip_idx in clip_upload_ids:
-            blocks.append({"object": "block", "type": "video", "video": {
+            gif = step.get("clip_mime") == "image/gif"
+            block_type = "image" if gif else "video"
+            label = "动图" if gif else "短片"
+            if seconds := step.get("clip_seconds"):
+                label += f"（{seconds} 秒）"
+            blocks.append({"object": "block", "type": block_type, block_type: {
                 "type": "file_upload", "file_upload": {"id": clip_upload_ids[clip_idx]},
-                "caption": rich_text(f"动作短片 · {format_timestamp(step.get('clip_sec', start_s or 0))}"),
+                "caption": rich_text(f"{label} · {format_timestamp(step.get('clip_sec', start_s or 0))}"),
             }})
     return blocks
 

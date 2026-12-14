@@ -139,6 +139,7 @@ HELP_TEXT = (
     "把链接、文字、图片、相册、语音、视频或 PDF 发给我，我会分类打标并归档到 Notion。\n"
     "· 链接或附件可附上「批注：内容」和 #标签；多图相册支持 #合并 / #拆分 指令。\n"
     "· 视频链接或视频附件可附要求，例如「只归档靠墙静蹲的片段，保留截图」。先转发、再回复那条视频也可以。\n"
+    "· 回复原视频试试 /video 只要第2和第4个动作，附截图和短片，或 /video 00:03-00:06 动图。\n"
     "· 回复自己已归档的原消息并以「批注：」开头，可补充个人批注。\n"
     "· 👀 处理中 · 👌 已归档 · 👍 已收录 · 🤔 降级留存 · 👎 写入失败\n"
     "· /find 关键词 · /recent [数量] · /stats 统计用量\n"
@@ -1208,6 +1209,9 @@ async def _process_message(update: dict) -> bool:
         return True
 
     media = extract_media(message)
+    if cmd == "/video" and not requested_video(text, entities, message, media):
+        await reply(chat_id, "请回复自己发的视频或同条附上 B 站、YouTube 链接，例如 /video 00:03-00:06 截图和短片。普通摘要可直接发送视频和要求。", message_id)
+        return True
     if not media and not text.strip():
         await reply(chat_id, "支持文字、链接、图片、相册、语音、音频、视频和 PDF。", message_id)
         return True
