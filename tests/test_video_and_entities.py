@@ -140,6 +140,14 @@ class TestVideoAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertIn("【发布机构与时间】欧盟委员会 2026", rendered)
         self.assertIn("【业务影响】未提及", rendered)  # 缺失字段显式标注未提及，不编造
 
+    def test_prompt_lists_entity_fields_and_schema_requires_details(self):
+        schema = gemini.response_model(("技术",)).model_json_schema()
+        self.assertIn("entity_details", schema["required"])
+        system, _ = gemini._prompt_parts([{"name": "技术"}], "Web", "标题", "正文", "", "PASS", input_type="Link",
+                                         suggested_tags=[], user_hashtags=[], extended=False)
+        self.assertIn("行业研报/政策法规（发布机构与时间、适用主体与范围", system)
+        self.assertIn("技术开源（定位、特性与场景", system)
+
     def test_jina_local_token_budget_enforcement(self):
         long_text = "开头内容" + ("中间正文" * 2000) + "结尾结论"
         trimmed = router._apply_jina_token_budget(long_text, "500")

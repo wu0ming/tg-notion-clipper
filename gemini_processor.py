@@ -158,9 +158,18 @@ def response_model(names: tuple[str, ...], with_extraction: bool = False) -> typ
         summary=(str, Field(description="遵循命中分类的提取重点提炼的3到5句高密度中文摘要")),
         key_points=(list[str], Field(description="3到6条结构化核心要点，每条简洁有力")),
         entity_type=(EntityEnum, Field(default=EntityEnum("通用"), description="识别内容所属实体类型")),
-        entity_details=(list[EntityField], Field(default_factory=list, description="按实体类型提取的关键结构化字段，缺失则省略或填未提及，禁止编造")),
+        # Required: with a default the model usually omits the list, so pages never get the entity template.
+        entity_details=(list[EntityField], Field(description=(
+            "命中非「通用」实体类型时，按该类型的模板字段逐项输出 label/value，label 用模板字段名；"
+            "原文没有的字段 value 写「未提及」，禁止编造。实体类型为「通用」时返回空数组"))),
         **extra_fields,
     )
+
+
+def entity_types_text() -> str:
+    """Entity types with their template fields, so the model knows which labels to fill."""
+    return "；".join(f"{name}（{'、'.join(fields)}）" if (fields := ENTITY_TEMPLATE_FIELDS.get(name)) else name
+                    for name in ENTITY_TYPES)
 
 
 def rules_text(categories: list[dict]) -> str:
@@ -191,7 +200,7 @@ def _prompt_parts(categories: list[dict], source_type: str, title: str, content:
     custom = custom_prompt or {}
     system_template = custom.get("system", DEFAULT_SYSTEM_PROMPT)
     system_values = {
-        "entity_types": ", ".join(ENTITY_TYPES),
+        "entity_types": entity_types_text(),
         "category_rules": rules_text(categories),
         "suggested_tags": ", ".join(suggested_tags or []) or "无",
     }
