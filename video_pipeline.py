@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -513,6 +514,31 @@ def extract_frames_from_bytes(video_bytes: bytes, suffix: str, duration_sec: int
         path = Path(tmpdir) / "source"
         path.write_bytes(video_bytes)
         return extract_frames_from_file(path, targets)
+
+
+def extract_audio_from_bytes(video_bytes: bytes, suffix: str, max_seconds: int) -> bytes:
+    """Mono 16 kHz 32 kbps MP3 of the first max_seconds, so a generic save can hear the narration.
+
+    Returns b"" when there is no audio track, ffmpeg is missing or decoding fails. About 240 KB a minute.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if not video_bytes or max_seconds <= 0 or not ffmpeg:
+        return b""
+    safe_suffix = suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,5}", suffix or "") else ""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        source = Path(tmpdir) / f"source{safe_suffix}"
+        out = Path(tmpdir) / "audio.mp3"
+        source.write_bytes(video_bytes)
+        try:
+            subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-threads", "1", "-protocol_whitelist", "file,pipe",
+                            "-i", str(source), "-map", "0:a:0", "-vn", "-sn", "-t", str(int(max_seconds)),
+                            "-ac", "1", "-ar", "16000", "-b:a", "32k", "-f", "mp3", str(out)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=True)
+            data = out.read_bytes()
+        except (OSError, subprocess.SubprocessError):
+            return b""
+    # A silent or tiny track adds tokens without evidence.
+    return data if len(data) > 4096 else b""
 
 
 async def extract_link_keyframes(url: str, target_secs: list[int], duration_sec: int = 0) -> tuple[list[tuple[int, bytes, str]], str]:

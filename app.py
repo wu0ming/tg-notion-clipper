@@ -81,7 +81,7 @@ from utils import (
     url_fingerprint,
 )
 from video_archive_writer import VideoRequest, evidence_blocks, prepare_video, requested_video, strip_share_title
-from video_pipeline import VideoAsset, extract_frames_from_bytes
+from video_pipeline import VideoAsset, extract_audio_from_bytes, extract_frames_from_bytes
 
 
 class _CloudRunFormatter(logging.Formatter):
@@ -669,13 +669,19 @@ async def _archive_clip(text: str, message: dict, media: TelegramMedia | None, f
         # Generic saves never send the original video to a model. Explicit requests took the evidence route above.
         model_media_bytes = model_media_mime = None
         if not use_local:
-            frames = await asyncio.to_thread(extract_frames_from_bytes, media_bytes, os.path.splitext(media.file_name)[1],
-                                             media.duration, max_frames=3)
-            if frames:
-                model_media_parts = [(frame, mime) for _, frame, mime in frames]
+            suffix = os.path.splitext(media.file_name)[1]
+            frames = await asyncio.to_thread(extract_frames_from_bytes, media_bytes, suffix, media.duration, max_frames=3)
+            # The narration usually carries what the frames cannot: a low-bitrate audio track costs
+            # about 32 tokens a second and stays on the paid key with the rest of the private media.
+            audio_limit = int(env("VIDEO_AUDIO_MAX_SEC", "600") or 0)
+            audio = await asyncio.to_thread(extract_audio_from_bytes, media_bytes, suffix, audio_limit)
+            model_media_parts = [(frame, mime) for _, frame, mime in frames] + ([(audio, "audio/mpeg")] if audio else [])
+            if model_media_parts:
                 tier = "Video-Keyframes"
-                note = f"已抽取 {len(frames)} 张画面用于分类"
+                heard = (f"，附前 {min(int(media.duration or audio_limit), audio_limit)} 秒音轨" if audio else "")
+                note = f"已抽取 {len(frames)} 张画面{heard}用于分类"
             else:
+                model_media_parts = None
                 content = f"文件名：{media.file_name}。无法解码预览画面，只能按文件名和随附文字分类。"
 
     if analyze and over_budget and (user_ctx and user_ctx.quota_policy == "stop"):
