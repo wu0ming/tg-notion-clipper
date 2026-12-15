@@ -77,6 +77,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy.ps1
 - `/clipkey` 用于获取桌面浏览器脚本配对码。
 - `/help` 用于查看帮助。启用任务队列后，也可用 `/queue <任务编号>` 查进度，并按回执提示用 `/retryclip <任务编号>` 恢复失败任务。
 
+命令名、说明、顺序和可用条件统一登记在 `bot_commands.py`，`/help` 与 Telegram「菜单」都由它生成。`deploy.ps1` 绑定 Webhook 后会运行一次 `python sync_bot_commands.py`，只有菜单与登记表不同时才写入并回读核对；同步失败不影响部署，可稍后单独重跑。只读检查用 `python sync_bot_commands.py --check`。
+
 ### 自定义剪藏 Prompt
 
 在「信息归档」下打开「剪藏 Prompt」。编辑「系统提示词」可调整角色、分析任务、输出语言和写作方式。编辑「素材消息模板」可调整正文、批注和其他素材信息传给模型的方式。请保留两个标题，程序会在运行时替换双花括号里的变量。

@@ -39,6 +39,7 @@ from album_aggregator import (
     strip_control_hashtags,
 )
 from browser_clipper import BrowserClip, MAX_CLIP_BYTES, archive_browser_clip, authorized_clip, clip_token_user, issue_clip_token
+import bot_commands
 from category_config import get_categories
 from classification_rules import choose_category, local_archive_requested, pending_category
 from clip_store import get_store, store_available
@@ -174,25 +175,9 @@ _archive_loop: asyncio.AbstractEventLoop | None = None
 _url_locks: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock] = WeakValueDictionary()
 _active_user_ctx: contextvars.ContextVar[UserContext | None] = contextvars.ContextVar("active_user_ctx", default=None)
 
-HELP_TEXT = (
-    "📎 怎么剪藏\n"
-    "直接发或转发文字、链接、图片、相册、语音、视频或 PDF，我会分类打标并保存到 Notion。\n"
-    "· 可附「批注：内容」和 #标签；相册支持 #合并 / #拆分。\n"
-    "· 视频可附要求，例如「只归档靠墙静蹲的片段，保留截图」。也可转发后回复视频提出要求。\n"
-    "· 回复原视频试试 /video 只要第2和第4个动作，附截图和短片，或 /video 00:03-00:06 动图。\n"
-    "· 回复自己已归档的原消息，发「批注：内容」可补充笔记。链接无法识别时，会按原文和可用附件整理。\n\n"
-    "⏳ 查进度和恢复\n"
-    "归档完成后，原进度消息会更新并附上 Notion 链接。\n"
-    "· /queue <任务编号> 查看状态、尝试次数和已归档的链接。\n"
-    "· /retryclip <任务编号> 按失败回执提示，在原会话恢复任务，无需重新转发。\n"
-    "· 👀 已接收或处理中 · 👌 已归档 · 👍 已收录 · 🤔 降级留存 · 👎 归档未完成\n\n"
-    "🔎 查找和设置\n"
-    "· /find 关键词 搜索归档 · /recent [数量] 查看最近归档（默认 5 条）\n"
-    "· /stats 查看近 7 天归档和 AI 用量 · /retag <页面ID> 标签1 标签2 修改标签\n"
-    "· /categories 查看分类 · /template 查看模板 · /reload 重新读取 Notion 配置\n"
-    "· /prompt 在私聊打开 Notion，可编辑主提示词和素材消息模板\n"
-    "· /clipkey 在私聊获取浏览器剪藏配对码 · /id 查看 Telegram 数字 ID"
-)
+def help_text(chat_type: str | None = "private") -> str:
+    """/start 与 /help 共用：按当前部署是否启用任务、是否私聊，从命令登记表生成。"""
+    return bot_commands.help_text(tasks_enabled=_durable_archive_enabled(), private=chat_type == "private")
 
 
 def _store_enabled() -> bool:
@@ -1520,13 +1505,16 @@ async def _process_message(update: dict) -> bool:
         if (note := explicit_note(text)) is not None:
             return await _handle_note_reply(message, target, note, user_ctx=user_ctx)
     if cmd in ("/start", "/help"):
-        await reply(chat_id, HELP_TEXT, message_id)
+        await reply(chat_id, help_text(message["chat"].get("type")), message_id)
+        return True
+    if cmd in ("/queue", "/retryclip") and not _durable_archive_enabled():
+        await reply(chat_id, bot_commands.TASKS_DISABLED, message_id)
         return True
     if cmd == "/queue":
         args = text.split()
         key = args[1] if len(args) == 2 else ""
-        if not re.fullmatch(r"[a-f0-9]{32}", key) or not _durable_archive_enabled():
-            await reply(chat_id, "用法：/queue <任务编号>（见队列回执）", message_id)
+        if not re.fullmatch(r"[a-f0-9]{32}", key):
+            await reply(chat_id, bot_commands.QUEUE_GUIDE, message_id)
             return True
         job = await ArchiveJob.load(key)
         data = job.data
@@ -1541,11 +1529,11 @@ async def _process_message(update: dict) -> bool:
             detail += f"\n{page_url}"
         await reply(chat_id, detail, message_id)
         return True
-    if cmd == "/retryclip" and _durable_archive_enabled():
+    if cmd == "/retryclip":
         args = text.strip().split()
         key = args[1] if len(args) == 2 else ""
         if not re.fullmatch(r"[a-f0-9]{32}", key):
-            await reply(chat_id, "用法：/retryclip <任务编号>", message_id)
+            await reply(chat_id, bot_commands.RETRY_GUIDE, message_id)
             return True
         job = await ArchiveJob.load(key)
         if job.data.get("tenant") != user_id or job.data.get("chat") != chat_id:
@@ -1640,7 +1628,7 @@ async def _process_message(update: dict) -> bool:
     if cmd == "/find":
         query = text.strip()[len("/find"):].strip()
         if not query:
-            await reply(chat_id, "用法：/find 关键词（本地 FTS5 + Notion 云端检索，支持中英文）", message_id)
+            await reply(chat_id, bot_commands.FIND_GUIDE, message_id)
             return True
         store = _maybe_store()
         hits = store.search_clips(query, tenant_id=user_ctx.user_id, limit=5) if store else []
@@ -1700,7 +1688,7 @@ async def _process_message(update: dict) -> bool:
     if cmd == "/retag":
         parts = text.strip().split()
         if len(parts) < 3:
-            await reply(chat_id, "用法：/retag <page_id> 新标签1 新标签2", message_id)
+            await reply(chat_id, bot_commands.RETAG_GUIDE, message_id)
             return True
         target_id, new_tags = parts[1], clean_tags(parts[2:], limit=8)
         clip = await _resolve_clip_for_action(target_id, user_ctx)
@@ -1716,7 +1704,11 @@ async def _process_message(update: dict) -> bool:
 
     media = extract_media(message)
     if cmd == "/video" and not requested_video(text, entities, message, media):
-        await reply(chat_id, "请回复自己发的视频或同条附上 B 站、YouTube 链接，例如 /video 00:03-00:06 截图和短片。普通摘要可直接发送视频和要求。", message_id)
+        await reply(chat_id, bot_commands.VIDEO_GUIDE, message_id)
+        return True
+    if cmd and cmd != "/video" and bot_commands.is_command_token(cmd):
+        # Unknown or mistyped command: answer and stop, so it is never archived as a note.
+        await reply(chat_id, bot_commands.unknown_command_text(cmd), message_id)
         return True
     if not media and not text.strip():
         await reply(chat_id, "支持文字、链接、图片、相册、语音、音频、视频和 PDF。", message_id)
