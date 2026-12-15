@@ -70,7 +70,9 @@ class WindowTests(unittest.TestCase):
         tail = {"start_sec": 240, "preview_sec": 245, "preview_limit_sec": 248}
         self.assertEqual(clip_window(tail, limits)[1:3], (240, 8))
         late_cue = {"start_sec": 100, "preview_sec": 111, "preview_limit_sec": 130}
-        self.assertEqual(clip_window(late_cue, limits)[1:3], (105, 8))
+        self.assertEqual(clip_window(late_cue, limits)[1:3], (109, 8))  # what follows the cue is the demo
+        near_end = {"start_sec": 100, "preview_sec": 111, "preview_limit_sec": 114}
+        self.assertEqual(clip_window(near_end, limits)[1:3], (106, 8))   # never past the next action
 
     def test_explicit_short_span_is_kept(self):
         step = select_steps("/video 00:03-00:04 短片", [], [], 20, 4).steps[0]

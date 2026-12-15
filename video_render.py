@@ -131,7 +131,9 @@ def clip_window(step: dict, limits: VideoLimits) -> tuple[int, int, int, bool]:
     cue = step.get("preview_sec")
     clip_start = start
     if cue is not None and cue + 2 > clip_start + want:
-        clip_start = int(cue) + 2 - want
+        # The cue ("做蹲起") announces the movement; the demonstration follows it. Ending the
+        # clip at the cue showed only the stance in the real squat sample, so start just before it.
+        clip_start = int(cue) - 2
     clip_end = min(clip_start + want, bound)
     clip_start = max(start, min(clip_start, clip_end - want))
     length = max(1, clip_end - clip_start)
