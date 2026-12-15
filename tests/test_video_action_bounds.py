@@ -127,6 +127,7 @@ class RenderTests(unittest.TestCase):
         step = steps[0]
         gif = Image.open(BytesIO(clips[step["gif_index"]][1]))
         self.assertGreater(gif.n_frames, 30)
+        self.assertEqual((step["clip_sec"], step["gif_sec"]), (20, 20))
 
     def test_gif_does_not_decode_the_rest_of_the_source(self):
         # palettegen waits for end of stream; with an output-side -t that was the end of the
@@ -137,7 +138,6 @@ class RenderTests(unittest.TestCase):
         _, clips, warning = render_steps(self.video, steps, "gif_only", VideoLimits())
         self.assertEqual((warning, len(clips)), ("", 1))
         self.assertLess(time.monotonic() - began, 5)
-        self.assertEqual((step["clip_sec"], step["gif_sec"]), (20, 20))
 
     def test_too_short_action_is_reported(self):
         steps = [{"start_sec": 10, "preview_limit_sec": 11, "evidence_source": OCR, "title": "第一个动作"},
