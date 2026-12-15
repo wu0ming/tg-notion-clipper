@@ -18,7 +18,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from video_evidence import CLIP, FRAME, GIF, NO_MEDIA, clean_instruction
+from video_evidence import CLIP, FRAME, GIF, NO_MEDIA, SHEET, clean_instruction
 
 log = logging.getLogger("clipper")
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
@@ -32,12 +32,16 @@ def _integer(key: str, default: int, low: int, high: int) -> int:
     return min(high, max(low, value))
 
 
+MAX_CLIP_SECONDS = 12   # a slow demonstration, or an explicit span, may run this long
+MIN_DEMO_SECONDS = 3    # an automatic clip shorter than this rarely shows a whole movement
+
+
 @dataclass(frozen=True)
 class VideoLimits:
     max_steps: int = 4
     media_bytes: int = 16 * 1024 * 1024
     duration: int = 900
-    clip_seconds: int = 4
+    clip_seconds: int = 8
     render_seconds: int = 36
 
     @classmethod
@@ -46,9 +50,34 @@ class VideoLimits:
             _integer("VIDEO_MAX_KEYFRAMES", 4, 1, 8),
             _integer("VIDEO_DOWNLOAD_MAX_MB", 16, 1, 48) * 1024 * 1024,
             _integer("VIDEO_MAX_DURATION_SEC", 900, 1, 1800),
-            _integer("VIDEO_CLIP_SECONDS", 4, 1, 8),
-            _integer("VIDEO_RENDER_TIMEOUT_SEC", 36, 2, 75),
+            _integer("VIDEO_CLIP_SECONDS", 8, 1, MAX_CLIP_SECONDS),
+            _integer("VIDEO_RENDER_TIMEOUT_SEC", 60, 2, 120),
         )
+
+
+# Each mode is a set of outputs per action: a cover frame, a 2x2 breakdown sheet, a loop GIF, an MP4.
+OUTPUT_SETS = {
+    "timestamps": frozenset(), "frames": frozenset({"frame"}), "clips": frozenset({"frame", "mp4"}),
+    "clip_only": frozenset({"mp4"}), "gifs": frozenset({"frame", "gif"}), "gif_only": frozenset({"gif"}),
+}
+OUTPUT_KINDS = ("frame", "sheet", "gif", "mp4")
+_KIND_PATTERNS = {"sheet": SHEET, "frame": FRAME, "gif": GIF, "mp4": CLIP}
+# "动图+视频": next to another media word, the bare word 视频 means the MP4, not the source video.
+_PAIRED_VIDEO = re.compile(rf"(?:{GIF}|{FRAME}|{SHEET})\s*[+＋和与及、/]\s*(?:原速)?视频|视频\s*[+＋和与及、/]\s*(?:{GIF}|{SHEET})", re.I)
+_ONLY = r"(?:只要|只需|仅需|仅要|只保留|仅保留|只生成)"
+
+
+def media_outputs(mode: str) -> frozenset:
+    if mode in OUTPUT_SETS:
+        return OUTPUT_SETS[mode]
+    return frozenset(part for part in mode.split("+") if part in OUTPUT_KINDS)
+
+
+def _mode_name(outputs: set[str]) -> str:
+    for name, value in OUTPUT_SETS.items():
+        if value == outputs:
+            return name
+    return "+".join(kind for kind in OUTPUT_KINDS if kind in outputs)
 
 
 def media_mode(note: str) -> str:
@@ -59,81 +88,221 @@ def media_mode(note: str) -> str:
     positive = NO_MEDIA.sub(" ", note)
     if re.search(r"(?:只要|仅要|仅需|只需|仅|只保留|只记录)\s*(?:时间|时间戳|时间码)", positive):
         return "timestamps"
-    no_frame = any(re.search(FRAME, match[0]) for match in NO_MEDIA.finditer(note))
-    if re.search(GIF, positive):
-        return "gif_only" if no_frame or not re.search(FRAME, positive) else "gifs"
-    no_clip = any(re.search(CLIP, match[0]) for match in NO_MEDIA.finditer(note))
-    if not no_clip and re.search(CLIP, positive) and not re.search(r"(?:只要|只需|仅需|仅保留)截图", positive):
-        return "clip_only" if no_frame or re.search(rf"(?:只要|只需|仅需|只保留){CLIP}", positive) else "clips"
-    return "timestamps" if no_frame else "frames"
+    negated = " ".join(match[0] for match in NO_MEDIA.finditer(note))
+    refused = {kind for kind, pattern in _KIND_PATTERNS.items() if re.search(pattern, negated, re.I)}
+    wanted = {kind for kind, pattern in _KIND_PATTERNS.items() if re.search(pattern, positive, re.I)}
+    if _PAIRED_VIDEO.search(positive):
+        wanted.add("mp4")
+    wanted -= refused
+    only = {kind for kind, pattern in _KIND_PATTERNS.items() if re.search(rf"{_ONLY}\s*(?:{pattern})", positive, re.I)}
+    if only:
+        wanted = only - refused
+    elif "mp4" in wanted and not wanted & {"frame", "gif"} and not refused & {"sheet", "frame"}:
+        # A playable clip is paired with a timestamped breakdown, not a duplicate cover image.
+        wanted.add("sheet")
+    if not wanted:
+        return "timestamps" if "frame" in refused else "frames"
+    return _mode_name(wanted)
+
+
+_KIND_LABEL = {"frame": "截图", "sheet": "分解图", "gif": "动图", "mp4": "短片"}
+_SIZE_CAP = {"frame": 384_000, "sheet": 900_000, "gif": 3_000_000, "mp4": 1_500_000}
+
+
+def clip_window(step: dict, limits: VideoLimits) -> tuple[int, int, int, bool]:
+    """(cover_sec, clip_start, length, explicit) for one action, kept inside the action.
+
+    An automatic clip starts where the action starts, so the entry movement is included, and
+    lasts VIDEO_CLIP_SECONDS. When the observed movement cue would fall past the end, the
+    window slides later; near the next action it slides earlier instead of shrinking.
+    """
+    start = max(0, int(step["start_sec"]))
+    end = step.get("end_sec")
+    source = step.get("evidence_source")
+    explicit = source == "用户时间码" and end is not None
+    bound = step.get("preview_limit_sec")
+    if source in {"章节", "用户时间码"} and end is not None:
+        bound = min(bound, end) if bound else end
+    if explicit:
+        length = max(1, min(MAX_CLIP_SECONDS, int(end) - start))
+        return start + min(1, (length - 1) // 2), start, length, True
+    want = limits.clip_seconds
+    bound = int(bound) if bound else start + want
+    cue = step.get("preview_sec")
+    clip_start = start
+    if cue is not None and cue + 2 > clip_start + want:
+        # The cue ("做蹲起") announces the movement; the demonstration follows it. Ending the
+        # clip at the cue showed only the stance in the real squat sample, so start just before it.
+        clip_start = int(cue) - 2
+    clip_end = min(clip_start + want, bound)
+    clip_start = max(start, min(clip_start, clip_end - want))
+    length = max(1, clip_end - clip_start)
+    cover = max(start, min(int(cue), clip_start + length - 1)) if cue is not None else clip_start + min(1, (length - 1) // 2)
+    return cover, clip_start, length, False
+
+
+def media_seconds(path: Path) -> float:
+    """Measured duration of a rendered file (ffprobe, or ffmpeg's own banner when ffprobe is absent)."""
+    try:
+        if ffprobe := shutil.which("ffprobe"):
+            out = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                  str(path)], capture_output=True, timeout=5, check=True).stdout
+            return float(out.strip() or 0)
+        if ffmpeg := shutil.which("ffmpeg"):
+            info = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-i", str(path)], capture_output=True, timeout=5)
+            if match := re.search(rb"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", info.stderr):
+                h, m, s = match.groups()
+                return int(h) * 3600 + int(m) * 60 + float(s)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return 0.0
+
+
+def _base_command(ffmpeg: str, path: Path, at: float, duration: float | None = None) -> list[str]:
+    # An input-side duration ends the stream itself. palettegen only emits its palette at
+    # end of stream, so with an output-side -t the GIF waited for the rest of the source to
+    # decode: 12 s instead of 1 s for an 8 s GIF from a 6-minute video.
+    limit = ["-t", str(duration)] if duration else []
+    return [ffmpeg, "-nostdin", "-v", "error", "-y", "-filter_threads", "1",
+            "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,avi,flv,mpegts,asf,ogg",
+            "-max_pixels", "16777216", "-threads", "1", "-ss", str(at), *limit, "-i", str(path),
+            "-map", "0:v:0", "-an", "-sn", "-dn", "-map_metadata", "-1"]
+
+
+def _run(command: list[str], out: Path, cap: int, timeout: float) -> bytes | None:
+    try:
+        done = subprocess.run(command + ["-threads", "1", "-fs", str(cap), str(out)], timeout=timeout,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode or not out.is_file() or not 0 < out.stat().st_size < cap:
+        return None
+    return out.read_bytes()
+
+
+def _render_sheet(ffmpeg: str, path: Path, start: int, length: int, out: Path, timeout: float) -> tuple[bytes, bool] | None:
+    """2x2 JPG of four moments across the clip, each labelled with its source time. (data, distinct)"""
+    from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
+
+    count = 4
+    pattern = out.with_name(out.stem + "-%d.jpg")
+    command = _base_command(ffmpeg, path, start) + [
+        "-t", str(length), "-vf", f"fps={count}/{length},scale='min(360,iw)':-2", "-frames:v", str(count), "-q:v", "4"]
+    try:
+        subprocess.run(command + [str(pattern)], timeout=timeout, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    files = sorted(out.parent.glob(out.stem + "-*.jpg"), key=lambda p: int(p.stem.rsplit("-", 1)[1]))
+    if len(files) < 2:
+        return None
+    images = [Image.open(f).convert("RGB") for f in files[:count]]
+    thumbs = [im.convert("L").resize((32, 18)) for im in images]
+    changes = [ImageStat.Stat(ImageChops.difference(a, b)).mean[0] for a, b in zip(thumbs, thumbs[1:])]
+    distinct = sum(change >= 3 for change in changes) >= 1
+    w, h = images[0].size
+    cols = 2
+    rows = (len(images) + 1) // 2
+    sheet = Image.new("RGB", (w * cols, h * rows), "white")
+    try:
+        font = ImageFont.load_default(size=max(14, h // 10))
+    except TypeError:
+        font = ImageFont.load_default()
+    draw = ImageDraw.Draw(sheet)
+    for i, im in enumerate(images):
+        x, y = (i % cols) * w, (i // cols) * h
+        sheet.paste(im.resize((w, h)), (x, y))
+        sec = start + i * length / len(images)
+        label = f"{i + 1} · {int(sec) // 60:02d}:{int(sec) % 60:02d}"
+        box = draw.textbbox((x + 6, y + 6), label, font=font)
+        draw.rectangle((box[0] - 4, box[1] - 3, box[2] + 4, box[3] + 3), fill=(0, 0, 0))
+        draw.text((x + 6, y + 6), label, fill=(255, 255, 255), font=font)
+    sheet.save(out, "JPEG", quality=82)
+    data = out.read_bytes()
+    return (data, distinct) if 0 < len(data) < _SIZE_CAP["sheet"] else None
 
 
 def render_steps(path: Path, steps: list[dict], mode: str, limits: VideoLimits):
-    """Attach indexes only for media that ffmpeg actually produced."""
+    """Render the requested outputs per action and record only what ffmpeg actually produced.
+
+    MP4s and GIFs go to `clips` (clip_index / gif_index); cover frames and breakdown sheets go
+    to `frames` (frame_index / sheet_index). Every automatic MP4 is measured after encoding; a
+    clip that came out shorter than a demonstration needs is flagged on its step as media_issue.
+    """
     frames, clips = [], []
-    if mode == "timestamps" or not steps:
+    outputs = media_outputs(mode)
+    if not outputs or not steps:
         return frames, clips, ""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return frames, clips, "运行环境未安装 yt-dlp 或 ffmpeg，已保留时间依据。"
     deadline = time.monotonic() + limits.render_seconds
-    gif = mode in {"gifs", "gif_only"}
-    want_frame = mode not in {"gif_only", "clip_only"}
-    want_clip = mode != "frames"
-    kinds = (["frame"] if want_frame else []) + (["clip"] if want_clip else [])
+    steps = steps[:limits.max_steps]
+    plans = [clip_window(step, limits) for step in steps]
+    for step, (_, _, length, explicit) in zip(steps, plans):
+        step.pop("media_issue", None)
+        if outputs & {"mp4", "gif", "sheet"} and not explicit and length < MIN_DEMO_SECONDS:
+            step["media_issue"] = f"动作区间仅 {length} 秒，示范可能不完整"
+    core = ["mp4"] if "mp4" in outputs else [next(k for k in ("gif", "sheet", "frame") if k in outputs)]
+    optional = [k for k in OUTPUT_KINDS if k in outputs and k not in core]
+    missing = 0
     with tempfile.TemporaryDirectory() as tmp:
-        for i, step in enumerate(steps[:limits.max_steps]):
-            start = max(0, int(step["start_sec"]))
-            end = step.get("end_sec")
-            length = min(limits.clip_seconds, max(1, end - start)) if end is not None else limits.clip_seconds
-            if "preview_limit_sec" in step:
-                length = min(length, max(1, step["preview_limit_sec"] - start))
-            sec = start + min(1, (length - 1) // 2)
-            clip_start = start
-            if "preview_sec" in step:
-                sec = max(start, int(step["preview_sec"]))
-                clip_start = max(start, sec - 1)
-                length = min(length, max(1, int(step["preview_limit_sec"]) - clip_start))
-            for kind in kinds:
-                remaining = deadline - time.monotonic()
-                if remaining < 0.1:
-                    return frames, clips, "媒体处理已到设定时限，剩余位置保留原片时间。"
-                is_frame = kind == "frame"
-                ext = "jpg" if is_frame else "gif" if gif else "mp4"
-                out = Path(tmp) / f"{i}.{ext}"
-                at = sec if is_frame else clip_start
-                size = 384_000 if is_frame else 1_500_000
-                command = [
-                    ffmpeg, "-nostdin", "-v", "error", "-y", "-filter_threads", "1",
-                    "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,avi,flv,mpegts,asf,ogg",
-                    "-max_pixels", "16777216", "-threads", "1", "-ss", str(at), "-i", str(path),
-                    "-map", "0:v:0", "-an", "-sn", "-dn", "-map_metadata", "-1",
-                ]
-                if is_frame:
-                    command += ["-frames:v", "1", "-vf", "scale='min(640,iw)':-2", "-q:v", "5"]
-                elif gif:
-                    command += ["-t", str(length), "-vf", "fps=6,scale='min(320,iw)':-2", "-loop", "0"]
-                else:
-                    command += ["-t", str(length), "-vf", "fps=8,scale='trunc(min(480,iw)/2)*2':-2",
-                                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
-                                "-b:v", "320k", "-maxrate", "500k", "-bufsize", "500k", "-movflags", "+faststart"]
-                command += ["-threads", "1", "-fs", str(size), str(out)]
-                try:
-                    done = subprocess.run(command, timeout=min(12, remaining), stdout=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL, check=False)
-                except (OSError, subprocess.TimeoutExpired):
-                    continue
-                if done.returncode or not out.is_file() or not 0 < out.stat().st_size < size:
-                    continue
-                if is_frame:
-                    step.update(frame_index=len(frames), frame_sec=sec)
-                    frames.append((sec, out.read_bytes(), "image/jpeg"))
-                else:
-                    step.update(clip_index=len(clips), clip_sec=clip_start, clip_seconds=length)
-                    step["clip_mime"] = "image/gif" if gif else "video/mp4"
-                    clips.append((clip_start, out.read_bytes(), step["clip_mime"]))
-    ok = (not want_frame or len(frames) == len(steps)) and (not want_clip or len(clips) == len(steps))
-    return frames, clips, "" if ok else "部分素材未能解码，已保留对应的来源时间。"
+        # Every action's main deliverable first, then the extra previews.
+        for kinds in (core, optional):
+            for i, (step, (cover, clip_start, length, explicit)) in enumerate(zip(steps, plans)):
+                for kind in kinds:
+                    remaining = deadline - time.monotonic()
+                    if remaining < 0.1:
+                        step.setdefault("media_issue", "媒体处理已到时限")
+                        missing += 1
+                        continue
+                    out = Path(tmp) / f"{i}-{kind}.{'jpg' if kind in ('frame', 'sheet') else kind}"
+                    timeout = min(20, remaining)
+                    if kind == "frame":
+                        data = _run(_base_command(ffmpeg, path, cover) + [
+                            "-frames:v", "1", "-vf", "scale='min(640,iw)':-2", "-q:v", "5"], out, _SIZE_CAP[kind], timeout)
+                        if data:
+                            step.update(frame_index=len(frames), frame_sec=cover)
+                            frames.append((cover, data, "image/jpeg"))
+                    elif kind == "sheet":
+                        made = _render_sheet(ffmpeg, path, clip_start, length, out, timeout)
+                        data = made[0] if made else None
+                        if made:
+                            step.update(sheet_index=len(frames), sheet_sec=clip_start, sheet_seconds=length,
+                                        sheet_distinct=made[1])
+                            frames.append((clip_start, data, "image/jpeg"))
+                    elif kind == "gif":
+                        data = None
+                        for fps, width in ((6, 320), (4, 240)):
+                            data = _run(_base_command(ffmpeg, path, clip_start, length) + [
+                                "-vf",
+                                f"fps={fps},scale='min({width},iw)':-2:flags=lanczos,split[a][b];"
+                                "[a]palettegen=max_colors=96[p];[b][p]paletteuse=dither=bayer", "-loop", "0"],
+                                out, _SIZE_CAP[kind], timeout)
+                            if data:
+                                break
+                        if data:
+                            step.update(gif_index=len(clips), gif_sec=clip_start, gif_seconds=length)
+                            clips.append((clip_start, data, "image/gif"))
+                    else:
+                        data = _run(_base_command(ffmpeg, path, clip_start) + [
+                            "-t", str(length), "-vf", "fps=8,scale='trunc(min(480,iw)/2)*2':-2",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+                            "-b:v", "320k", "-maxrate", "500k", "-bufsize", "500k", "-movflags", "+faststart"],
+                            out, _SIZE_CAP[kind], timeout)
+                        if data:
+                            measured = media_seconds(out) or float(length)
+                            step.update(clip_index=len(clips), clip_sec=clip_start,
+                                        clip_seconds=round(measured, 1), clip_mime="video/mp4")
+                            clips.append((clip_start, data, "video/mp4"))
+                            if not explicit and measured < MIN_DEMO_SECONDS:
+                                step["media_issue"] = f"短片仅 {measured:.0f} 秒，示范可能不完整"
+                            elif measured + 0.6 < length:
+                                step["media_issue"] = f"短片在 {measured:.0f} 秒处截断"
+                    if not data:
+                        missing += 1
+                        step.setdefault("media_issue", f"{_KIND_LABEL[kind]}未生成")
+    return frames, clips, "" if not missing else "部分素材未能生成，已保留对应的来源时间。"
 
 
 def embedded_subtitles(path: Path, duration: int) -> list[dict]:

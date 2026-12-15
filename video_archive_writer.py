@@ -119,17 +119,21 @@ async def evidence_blocks(request: VideoRequest, output: dict, token: str) -> tu
         }})
     warnings = []
     uploads = {}
-    for kind, field, extension, label in (("frames", "frame_index", "jpg", "截图"), ("clips", "clip_index", "mp4", "短片")):
+    # frames holds cover frames and breakdown sheets; clips holds MP4s and GIFs (see render_steps).
+    for kind, fields_, extension in (("frames", ("frame_index", "sheet_index"), "jpg"),
+                                     ("clips", ("clip_index", "gif_index"), "mp4")):
         ids = {}
-        referenced = {step.get(field) for step in output["steps"]}
+        roles = {step.get(f): f for step in output["steps"] for f in fields_ if step.get(f) is not None}
         for idx, (sec, data, mime) in enumerate(output.get(kind, [])):
-            if idx not in referenced:
+            if idx not in roles:
                 continue
+            gif = mime == "image/gif"
+            name = {"sheet_index": "分解图", "frame_index": "截图", "gif_index": "动图"}.get(roles[idx], "动图" if gif else "短片")
+            stem = {"sheet_index": "sheet", "gif_index": "gif"}.get(roles[idx], kind)
             try:
-                ext = "gif" if mime == "image/gif" else extension
-                ids[idx] = await upload_file(notion_client(), (data, mime, f"{kind}-{sec}s.{ext}"), token=token)
+                ext = "gif" if gif else extension
+                ids[idx] = await upload_file(notion_client(), (data, mime, f"{stem}-{sec}s.{ext}"), token=token)
             except Exception as exc:
-                name = "动图" if mime == "image/gif" else label
                 warnings.append(f"{format_timestamp(sec)} {name}未上传（{type(exc).__name__}）")
         uploads[kind] = ids
     blocks.extend(build_video_step_blocks(output["steps"], uploads["frames"], uploads["clips"]))

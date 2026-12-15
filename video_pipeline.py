@@ -602,13 +602,21 @@ def _package(asset, selection, categories, user_note, frames, clips, media_note)
     if any(s.get("clip_seconds") and s.get("end_sec") and
            s["end_sec"] - s["start_sec"] > s["clip_seconds"] for s in steps):
         reasons.append("标题标注来源区间，附件为该区间内的短预览。")
-    status = ("PASS" if not selection.note and not media_note and asset.access_status != "FALLBACK" else "PARTIAL") if steps else (
-        "PARTIAL" if asset.title or asset.access_status != "FALLBACK" else "FALLBACK")
-    clip_label = "段动图" if clips and clips[0][2] == "image/gif" else "段短片"
+    issues = [(i, s["media_issue"]) for i, s in enumerate(steps, 1) if s.get("media_issue")]
+    if issues:
+        # Name what is incomplete instead of reporting PASS on a 1-second clip.
+        reasons.append(f"已定位 {len(steps)}/{len(steps)}，完整示范 {len(steps) - len(issues)}/{len(steps)}：" +
+                       "；".join(f"第 {i} 项{text}" for i, text in issues))
+    status = ("PASS" if not selection.note and not media_note and not issues and asset.access_status != "FALLBACK"
+              else "PARTIAL") if steps else ("PARTIAL" if asset.title or asset.access_status != "FALLBACK" else "FALLBACK")
+    counts = [(sum("frame_index" in s for s in steps), "张截图"), (sum("sheet_index" in s for s in steps), "张分解图"),
+              (sum("gif_index" in s or ("clip_index" in s and s.get("clip_mime") == "image/gif") for s in steps), "段动图"),
+              (sum("clip_index" in s and s.get("clip_mime") != "image/gif" for s in steps), "段短片")]
+    made = "、".join(f"{n} {label}" for n, label in counts if n) or "0 张截图、0 段短片"
     return {
         "asset": asset, "result": AnalysisResult(
             title=(asset.title or "视频动作归档")[:80], category=category["name"], tags=["视频教程"],
-            summary=(f"根据指令找到 {len(steps)} 个有时间依据的位置，提取 {len(frames)} 张截图、{len(clips)} {clip_label}。"
+            summary=(f"根据指令找到 {len(steps)} 个有时间依据的位置，提取 {made}。"
                      if steps else "已保存来源和归档要求，等待可验证的时间定位。"),
             key_points=[f"[{format_timestamp(s['start_sec'])}] {s['title']}" for s in steps],
             extracted_text="\n".join(s["explanation"] for s in steps), entity_type="视频教程/访谈",

@@ -447,13 +447,45 @@ def build_video_step_blocks(steps: list[dict], image_upload_ids: dict[int, str] 
             ts_url = step.get("timestamp_url") or ""
             rt = rich_text(f"[{ts_label}] ", link_url=ts_url) + rt
         blocks.append({"object": "block", "type": "heading_3", "heading_3": {"rich_text": rt}})
-        if evidence := step.get("evidence_source"):
-            blocks.append({"object": "block", "type": "paragraph", "paragraph": {
-                "rich_text": rich_text(f"定位依据：{evidence}")}})
-        if explanation := (step.get("explanation") or "").strip():
-            for piece in chunk_text(explanation, 1800)[:4]:
-                blocks.append({"object": "block", "type": "paragraph",
-                               "paragraph": {"rich_text": rich_text(piece)}})
+        clips = clip_upload_ids or {}
+
+        def media(block_type: str, upload_id: str, caption: str) -> dict:
+            return {"object": "block", "type": block_type, block_type: {
+                "type": "file_upload", "file_upload": {"id": upload_id}, "caption": rich_text(caption)}}
+
+        def span(sec, length) -> str:
+            sec = sec if sec is not None else (start_s or 0)
+            return f"{format_timestamp(sec)}–{format_timestamp(sec + length)}" if length else format_timestamp(sec)
+
+        def seconds_label(value) -> str:
+            return f"{value:g}" if isinstance(value, (int, float)) else str(value)
+
+        # Recognise the action first (picture or loop), then watch it (video), then the tips.
+        frame_idx = step.get("frame_index")
+        if frame_idx is not None and frame_idx in upload_map:
+            blocks.append(media("image", upload_map[frame_idx],
+                                f"真实视频关键帧 · {format_timestamp(step.get('frame_sec', start_s or 0))}"))
+        gif_idx = step.get("gif_index")
+        if gif_idx is not None and gif_idx in clips:
+            blocks.append(media("image", clips[gif_idx],
+                                f"动图（{seconds_label(step.get('gif_seconds'))} 秒，循环） · {span(step.get('gif_sec'), step.get('gif_seconds'))}"))
+        sheet_idx = step.get("sheet_index")
+        if sheet_idx is not None and sheet_idx in upload_map:
+            name = "动作分解图" if step.get("sheet_distinct", True) else "时间序列截图（画面变化小）"
+            blocks.append(media("image", upload_map[sheet_idx],
+                                f"{name} · 4 格 · {span(step.get('sheet_sec'), step.get('sheet_seconds'))}"))
+        clip_idx = step.get("clip_index")
+        if clip_idx is not None and clip_idx in clips:
+            gif = step.get("clip_mime") == "image/gif"  # older archives stored a GIF as the clip
+            label = "动图" if gif else "短片"
+            if seconds := step.get("clip_seconds"):
+                label += f"（{seconds_label(seconds)} 秒）"
+            blocks.append(media("image" if gif else "video", clips[clip_idx],
+                                f"{label} · {span(step.get('clip_sec'), step.get('clip_seconds'))}"))
+        if issue := step.get("media_issue"):
+            blocks.append({"object": "block", "type": "callout", "callout": {
+                "rich_text": rich_text(f"示范不完整：{issue}。可点标题时间回原片查看。"),
+                "icon": {"type": "emoji", "emoji": "⚠️"}}})
         for cue in step.get("cues") or []:
             if str(cue).strip():
                 blocks.append({"object": "block", "type": "bulleted_list_item",
@@ -463,25 +495,16 @@ def build_video_step_blocks(steps: list[dict], image_upload_ids: dict[int, str] 
                 "rich_text": rich_text(f"注意事项：{caution}"),
                 "icon": {"type": "emoji", "emoji": "⚠️"},
             }})
-        frame_idx = step.get("frame_index")
-        if frame_idx is not None and frame_idx in upload_map:
-            cap = f"真实视频关键帧 · {format_timestamp(step.get('frame_sec', start_s or 0))}"
-            blocks.append({"object": "block", "type": "image", "image": {
-                "type": "file_upload",
-                "file_upload": {"id": upload_map[frame_idx]},
-                "caption": rich_text(cap),
-            }})
-        clip_idx = step.get("clip_index")
-        if clip_upload_ids and clip_idx in clip_upload_ids:
-            gif = step.get("clip_mime") == "image/gif"
-            block_type = "image" if gif else "video"
-            label = "动图" if gif else "短片"
-            if seconds := step.get("clip_seconds"):
-                label += f"（{seconds} 秒）"
-            blocks.append({"object": "block", "type": block_type, block_type: {
-                "type": "file_upload", "file_upload": {"id": clip_upload_ids[clip_idx]},
-                "caption": rich_text(f"{label} · {format_timestamp(step.get('clip_sec', start_s or 0))}"),
-            }})
+        evidence_children = []
+        if evidence := step.get("evidence_source"):
+            evidence_children.append({"object": "block", "type": "paragraph", "paragraph": {
+                "rich_text": rich_text(f"定位依据：{evidence}")}})
+        if explanation := (step.get("explanation") or "").strip():
+            evidence_children += [{"object": "block", "type": "paragraph", "paragraph": {"rich_text": rich_text(piece)}}
+                                  for piece in chunk_text(explanation, 1800)[:4]]
+        if evidence_children:
+            blocks.append({"object": "block", "type": "toggle", "toggle": {
+                "rich_text": rich_text("定位依据与原文"), "children": evidence_children}})
     return blocks
 
 

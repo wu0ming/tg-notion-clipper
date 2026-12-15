@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 import re
 import unicodedata
 
@@ -14,7 +15,8 @@ VIDEO_COMMAND = re.compile(r"^/video(?:@\w+)?(?:\s+|$)", re.I)
 FRAME = r"(?:截图|截屏|关键帧|图片|screenshots?|keyframes?)"
 CLIP = r"(?:短视频|短片|片段|视频剪辑|mp4|clips?)"
 GIF = r"(?:动图|gif)"
-MEDIA = rf"(?:{FRAME}|{CLIP}|{GIF})"
+SHEET = r"(?:动作分解图?|分解图|拆解图|拼图|四宫格|九宫格|contact\s*sheet)"
+MEDIA = rf"(?:{SHEET}|{FRAME}|{CLIP}|{GIF})"
 NO_MEDIA = re.compile(rf"(?:不要|不用|无需|不需要|不留|不带|不生成|不附)(?:再)?(?:生成|保存|附上|保留|提供)?\s*{MEDIA}(?:\s*[和与及、或+]\s*{MEDIA})*", re.I)
 COUNT = re.compile(rf"({NUMBER})\s*(?:个|组|种|项|套)?\s*(?:关键|主要)?(?:动作|练习|步骤|片段)")
 POSTURE = re.compile(r"(?:站姿|站立|坐姿|仰卧|俯卧|侧卧|跪姿|宽距|窄距|弓步|单腿|双腿)(?:保持)?[^，。！？]{0,7}(?:勾脚|抬腿|屈膝|伸膝|屈伸|双脚悬空|蹲起|深蹲|提踵|抬髋|划船|推举|平举|屈肘|伸肘|开合|转体|侧屈)")
@@ -131,6 +133,42 @@ def _count(note: str) -> int:
     return max(0, number_value(match[1]))
 
 
+TITLE_MERGE_SECONDS = 3
+
+
+def _same_caption(a: str, b: str) -> bool:
+    return a == b or a in b or b in a or SequenceMatcher(None, a, b).ratio() >= 0.6
+
+
+def action_boundaries(rows: list[tuple[int, tuple]]) -> set[int]:
+    """Start times of distinct actions, after merging repeated sightings of one title.
+
+    OCR samples the same on-screen title on consecutive frames, sometimes with a misread
+    character. Each repeat used to count as a new action and cut the previous clip to 1 s.
+    A numbered title counts once per number; an unnumbered posture title is merged into a
+    boundary seen up to TITLE_MERGE_SECONDS earlier. Different numbers are never merged,
+    however close together they are.
+    """
+    out: set[int] = set()
+    numbers: set[int] = set()
+    last_title: tuple[int, str] | None = None
+    for start, (kind, value) in sorted(rows, key=lambda r: (r[0], r[1][0] != "ordinal")):
+        if kind == "ordinal":
+            if value not in numbers:
+                numbers.add(value)
+                out.add(start)
+            continue
+        if kind == "chapter":
+            out.add(start)
+            continue
+        near = any(start - TITLE_MERGE_SECONDS <= t <= start for t in out)
+        repeat = last_title and start - last_title[0] <= TITLE_MERGE_SECONDS and _same_caption(value, last_title[1])
+        last_title = (start, value)
+        if not near and not repeat:
+            out.add(start)
+    return out
+
+
 def select_steps(note: str, segments: list[dict], chapters: list[dict], duration: int, limit: int,
                  *, caption_source: str = "字幕", source_title: str = "") -> Selection:
     note = clean_instruction(note)
@@ -178,7 +216,7 @@ def select_steps(note: str, segments: list[dict], chapters: list[dict], duration
         scoped_topic = True
         targets = []
     rows = []
-    context_rows, boundaries = [], set()
+    context_rows, boundary_rows, chapter_ends = [], [], set()
     for source, items in (("章节", chapters), (caption_source, segments)):
         for item in items[:12000]:
             text = str(item.get("title") or item.get("text") or "").strip()
@@ -197,7 +235,15 @@ def select_steps(note: str, segments: list[dict], chapters: list[dict], duration
                 context_rows.append((start, text))
             action = ORDINAL.search(text)
             if action or source == "章节" or item.get("kind") == "action_title":
-                boundaries.add(start)
+                if action:
+                    key = ("ordinal", number_value(re.search(NUMBER, action[0])[0]))
+                elif source == "章节":
+                    key = ("chapter", start)
+                    if end:
+                        chapter_ends.add(end)
+                else:
+                    key = ("title", compact)
+                boundary_rows.append((start, key))
             terms = [t for t in targets if _matched_phrase(t, compact)]
             if require_demonstration and terms:
                 if all(evidence_conflicts(t, text) for t in terms):
@@ -228,7 +274,11 @@ def select_steps(note: str, segments: list[dict], chapters: list[dict], duration
         seen_labels.add(label)
         if ord_key is not None:
             seen_ordinals.add(ord_key)
-        found.append(step(start, end, text, source))
+        # A subtitle's end time only says when the words left the screen, not when the action ends.
+        item = step(start, end if source == "章节" else None, text, source)
+        if source != "章节" and end is not None:
+            item["evidence_end_sec"] = end
+        found.append(item)
     if not found:
         return Selection([], "现有字幕或章节未找到符合指令的时间依据。可回复具体时间码，如 01:20–01:26。")
     if count and len(found) < count:
@@ -245,6 +295,7 @@ def select_steps(note: str, segments: list[dict], chapters: list[dict], duration
         if unmatched:
             message += "未定位：" + "、".join(unmatched)[:100] + "。"
     context_rows.sort()
+    boundaries = action_boundaries(boundary_rows) | chapter_ends
     for s in selected:
         start = s["start_sec"]
         stop = min((t for t in boundaries if t > start), default=duration or start + 15)
@@ -274,7 +325,7 @@ def select_steps(note: str, segments: list[dict], chapters: list[dict], duration
             if s["evidence_source"] != caption_source:
                 continue
             start = s["start_sec"]
-            s["evidence_start_sec"], s["evidence_end_sec"] = start, s["end_sec"]
+            s["evidence_start_sec"], s["evidence_end_sec"] = start, s.get("evidence_end_sec", s["end_sec"])
             # One sampled subtitle is an observation, never the full duration of an action.
             s["end_sec"] = None
             observed = []
