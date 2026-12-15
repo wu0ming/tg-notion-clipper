@@ -185,7 +185,12 @@ if ($Python) { & $Python set_webhook.py $url } else { Write-Host "未找到 Pyth
 # ---------- 9. 同步 Telegram 命令菜单（失败不影响部署，可单独重试） ----------
 Step "同步 Telegram 命令菜单"
 if ($Python) {
-    & $Python sync_bot_commands.py --env-file "$PSScriptRoot\.env"
+    # /queue and /retryclip follow what the deployed service actually runs, not this machine's .env:
+    # the durable queue is often enabled later by infra/enable-telegram-queue.sh in Cloud Shell.
+    $deployedEnv = (& gcloud run services describe $Service --project $Project --region $Region --format=json 2>$null |
+        ConvertFrom-Json).spec.template.spec.containers[0].env
+    $tasks = if ($deployedEnv | Where-Object { $_.name -eq "TELEGRAM_STATE_BUCKET" -and ($_.value -or $_.valueFrom) }) { "on" } else { "off" }
+    & $Python sync_bot_commands.py --env-file "$PSScriptRoot\.env" --tasks $tasks
     if ($LASTEXITCODE -ne 0) {
         Write-Host "  [警告] 命令菜单同步未完成，服务和 Webhook 不受影响。稍后在本目录重试：python sync_bot_commands.py（只读检查：python sync_bot_commands.py --check）" -ForegroundColor Yellow
     }
