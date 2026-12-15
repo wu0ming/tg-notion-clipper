@@ -158,10 +158,14 @@ def media_seconds(path: Path) -> float:
     return 0.0
 
 
-def _base_command(ffmpeg: str, path: Path, at: float) -> list[str]:
+def _base_command(ffmpeg: str, path: Path, at: float, duration: float | None = None) -> list[str]:
+    # An input-side duration ends the stream itself. palettegen only emits its palette at
+    # end of stream, so with an output-side -t the GIF waited for the rest of the source to
+    # decode: 12 s instead of 1 s for an 8 s GIF from a 6-minute video.
+    limit = ["-t", str(duration)] if duration else []
     return [ffmpeg, "-nostdin", "-v", "error", "-y", "-filter_threads", "1",
             "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,avi,flv,mpegts,asf,ogg",
-            "-max_pixels", "16777216", "-threads", "1", "-ss", str(at), "-i", str(path),
+            "-max_pixels", "16777216", "-threads", "1", "-ss", str(at), *limit, "-i", str(path),
             "-map", "0:v:0", "-an", "-sn", "-dn", "-map_metadata", "-1"]
 
 
@@ -270,8 +274,8 @@ def render_steps(path: Path, steps: list[dict], mode: str, limits: VideoLimits):
                     elif kind == "gif":
                         data = None
                         for fps, width in ((6, 320), (4, 240)):
-                            data = _run(_base_command(ffmpeg, path, clip_start) + [
-                                "-t", str(length), "-vf",
+                            data = _run(_base_command(ffmpeg, path, clip_start, length) + [
+                                "-vf",
                                 f"fps={fps},scale='min({width},iw)':-2:flags=lanczos,split[a][b];"
                                 "[a]palettegen=max_colors=96[p];[b][p]paletteuse=dither=bayer", "-loop", "0"],
                                 out, _SIZE_CAP[kind], timeout)
