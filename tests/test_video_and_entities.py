@@ -220,13 +220,33 @@ class TestVideoAndEntities(unittest.IsolatedAsyncioTestCase):
         with (patch.object(app, "_get_tg_client"),
               patch.object(app, "download_media", AsyncMock(return_value=b"mp4-long")),
               patch.object(app, "extract_frames_from_bytes", return_value=[(10, b"jpg1", "image/jpeg"), (60, b"jpg2", "image/jpeg")]) as extract_frames,
+              patch.object(app, "extract_audio_from_bytes", return_value=b"mp3" * 3000) as extract_audio,
               patch.object(app, "analyze_content", AsyncMock(return_value=(analysis, {}, "gemini-3.5-flash-lite"))) as analyze,
               patch.object(app, "save_to_notion", AsyncMock(return_value=("https://notion.so/p/long", False))) as save):
             await app._archive_message("看看这个", [], msg, media)
         extract_frames.assert_called_once()
+        self.assertEqual(extract_audio.call_args.args[2], 600)
         self.assertIsNone(analyze.call_args.kwargs["media_bytes"])
-        self.assertEqual(len(analyze.call_args.kwargs["media_parts"]), 2)
+        self.assertEqual([m for _, m in analyze.call_args.kwargs["media_parts"]], ["image/jpeg", "image/jpeg", "audio/mpeg"])
         self.assertEqual(save.call_args.kwargs["fetch_tier"], "Video-Keyframes")
+        self.assertIn("附前 120 秒音轨", save.call_args.args[6])
+
+    def test_audio_track_is_extracted_only_when_present(self):
+        import shutil
+        import subprocess
+        from video_pipeline import extract_audio_from_bytes
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            voiced, silent = Path(tmp) / "v.mp4", Path(tmp) / "s.mp4"
+            base = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=64x64:d=4"]
+            subprocess.run([*base, "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-shortest",
+                            "-c:v", "libx264", "-c:a", "aac", str(voiced)], check=True)
+            subprocess.run([*base, "-c:v", "libx264", str(silent)], check=True)
+            audio = extract_audio_from_bytes(voiced.read_bytes(), ".mp4", 600)
+            self.assertTrue(audio[:3] == b"ID3" or audio[0] == 0xFF)
+            self.assertEqual(extract_audio_from_bytes(silent.read_bytes(), ".mp4", 600), b"")
+            self.assertEqual(extract_audio_from_bytes(voiced.read_bytes(), ".mp4", 0), b"")
 
 
 if __name__ == "__main__":
