@@ -156,7 +156,9 @@ class RealVideoTests(unittest.IsolatedAsyncioTestCase):
             blocks, warnings = await writer.evidence_blocks(req, out, "test")
         self.assertFalse(warnings)
         self.assertTrue(up.await_args.args[1][2].endswith(".gif"))
-        self.assertEqual(blocks[-1]["image"]["file_upload"]["id"], "gif")
+        images = [b["image"]["file_upload"]["id"] for b in blocks if b["type"] == "image"]
+        self.assertEqual(images, ["gif"])
+        self.assertEqual(blocks[-1]["type"], "toggle")  # raw evidence is folded after the media
 
     async def test_real_limits_no_unrelated_media_processing(self):
         with (patch.object(app, "analyze_content", AsyncMock()) as ai,

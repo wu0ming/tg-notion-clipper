@@ -68,14 +68,15 @@ class EvidenceTests(unittest.TestCase):
             rows = [{"start_sec": 1, "end_sec": None, "preview_sec": 4, "preview_limit_sec": 8}]
             frames, clips, note = render_steps(source, rows, "clips", VideoLimits())
             self.assertEqual(note, "")
-            self.assertEqual((frames[0][0], clips[0][0]), (4, 3))
+            # The clip now starts with the action (entry movement included) and runs to its bound.
+            self.assertEqual((frames[0][0], clips[0][0]), (4, 1))
             self.assertTrue(frames[0][1].startswith(b"\xff\xd8"))
             out = Path(directory) / "clip.mp4"
             out.write_bytes(clips[0][1])
             probe = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-show_format",
                                                        "-of", "json", str(out)]))
             self.assertEqual([s["codec_type"] for s in probe["streams"]], ["video"])
-            self.assertEqual(float(probe["format"]["duration"]), 4)
+            self.assertEqual(float(probe["format"]["duration"]), 7)
 
     def test_invalid_config_is_bounded(self):
         with patch.dict(os.environ, {"VIDEO_MAX_KEYFRAMES": "1000", "VIDEO_DOWNLOAD_MAX_MB": "oops",
