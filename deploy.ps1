@@ -1,7 +1,7 @@
 # tg-notion-clipper 一键部署到 Google Cloud Run（Windows PowerShell 5.1 / 7 均可）
 # 用法：双击 deploy.bat，或在本目录执行 powershell -ExecutionPolicy Bypass -File deploy.ps1
 # 步骤：读取 .env → 生成 Webhook 密钥 → 启用 API → 写入 Secret Manager（5/6 免费额度内）
-#       → 授权服务账号 → 部署（1Gi 内存、含 ffmpeg/yt-dlp）→ 镜像清理策略 → 绑定 Telegram Webhook → 预算告警
+#       → 授权服务账号 → 部署（1Gi 内存、含 ffmpeg/yt-dlp）→ 镜像清理策略 → 预算告警 → 绑定 Telegram Webhook → 同步命令菜单
 param([switch]$NoPause)
 
 $ErrorActionPreference = "Continue"
@@ -181,6 +181,20 @@ if ($cfg["GCP_BILLING_ACCOUNT"]) {
 # ---------- 8. 绑定 Telegram Webhook ----------
 Step "绑定 Telegram Webhook"
 if ($Python) { & $Python set_webhook.py $url } else { Write-Host "未找到 Python，请手动运行：python set_webhook.py $url" -ForegroundColor Yellow }
+
+# ---------- 9. 同步 Telegram 命令菜单（失败不影响部署，可单独重试） ----------
+Step "同步 Telegram 命令菜单"
+if ($Python) {
+    # /queue and /retryclip follow what the deployed service actually runs, not this machine's .env:
+    # the durable queue is often enabled later by infra/enable-telegram-queue.sh in Cloud Shell.
+    $deployedEnv = (& gcloud run services describe $Service --project $Project --region $Region --format=json 2>$null |
+        ConvertFrom-Json).spec.template.spec.containers[0].env
+    $tasks = if ($deployedEnv | Where-Object { $_.name -eq "TELEGRAM_STATE_BUCKET" -and ($_.value -or $_.valueFrom) }) { "on" } else { "off" }
+    & $Python sync_bot_commands.py --env-file "$PSScriptRoot\.env" --tasks $tasks
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  [警告] 命令菜单同步未完成，服务和 Webhook 不受影响。稍后在本目录重试：python sync_bot_commands.py（只读检查：python sync_bot_commands.py --check）" -ForegroundColor Yellow
+    }
+} else { Write-Host "未找到 Python，请手动运行：python sync_bot_commands.py" -ForegroundColor Yellow }
 
 Write-Host "`n部署完成。在 Telegram 给 Bot 发一条链接试试。查看日志：gcloud run services logs read $Service --region $Region --limit 50" -ForegroundColor Green
 if (-not $NoPause) { Read-Host "按回车退出" }
